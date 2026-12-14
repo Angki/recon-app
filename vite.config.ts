@@ -1,8 +1,47 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import electron from 'vite-plugin-electron';
 import renderer from 'vite-plugin-electron-renderer';
 import tailwindcss from '@tailwindcss/vite';
+
+// Production builds run from file:// and never call remote services directly:
+// all network work happens in the main process over IPC. Development needs the
+// Vite HMR socket and its injected inline preamble.
+function cspPlugin(): Plugin {
+  const productionPolicy = [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-src 'none'",
+    "worker-src 'self'",
+    "manifest-src 'self'"
+  ].join('; ');
+  const developmentPolicy = [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self' data:",
+    "connect-src 'self' ws: http: https:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'none'",
+    "frame-src 'none'"
+  ].join('; ');
+
+  return {
+    name: 'recon-inject-csp',
+    transformIndexHtml(html, ctx) {
+      return html.replace('__CSP_POLICY__', ctx.server ? developmentPolicy : productionPolicy);
+    }
+  };
+}
 
 // https://vitejs.dev/config/
 export default defineConfig({
@@ -21,6 +60,7 @@ export default defineConfig({
     }
   },
   plugins: [
+    cspPlugin(),
     tailwindcss(),
     react(),
     electron([

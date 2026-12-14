@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('api', {
   // Scanners
   startScan: (targetUrl: string, config: Record<string, unknown>) => ipcRenderer.invoke('scan:start', targetUrl, config),
   stopScan: (scanId: string) => ipcRenderer.invoke('scan:stop', scanId),
+  getScanRetryPlan: (scanId: string) => ipcRenderer.invoke('scan:retryPlan', scanId),
+  retryScan: (scanId: string) => ipcRenderer.invoke('scan:retryStart', scanId),
   
   // Real-time events — safe event wrapping (strips internal Electron event object)
   onScanOutput: (callback: (event: unknown, data: { scanId: string, scanner: string, type: string, message: string }) => void) => {
@@ -36,24 +38,66 @@ contextBridge.exposeInMainWorld('api', {
     return () => { ipcRenderer.removeListener('scan:endpoints-discovered', handler); };
   },
   
+  // Scan Queue & Monitoring
+  getScanQueue: () => ipcRenderer.invoke('queue:list'),
+  enqueueScan: (targetUrl: string, config: Record<string, unknown>, label?: string) => ipcRenderer.invoke('queue:enqueue', targetUrl, config, label),
+  cancelQueueItem: (itemId: string) => ipcRenderer.invoke('queue:cancel', itemId),
+  clearQueueFinished: () => ipcRenderer.invoke('queue:clear'),
+  createScanSchedule: (input: { label: string; targetUrl: string; config: Record<string, unknown>; intervalMinutes: number }) => ipcRenderer.invoke('schedule:create', input),
+  updateScanSchedule: (scheduleId: string, patch: { enabled?: boolean; intervalMinutes?: number; label?: string }) => ipcRenderer.invoke('schedule:update', scheduleId, patch),
+  deleteScanSchedule: (scheduleId: string) => ipcRenderer.invoke('schedule:delete', scheduleId),
+  runScanScheduleNow: (scheduleId: string) => ipcRenderer.invoke('schedule:runNow', scheduleId),
+  onScanQueueUpdate: (callback: (event: unknown, snapshot: import('../src/types/global').ScanQueueSnapshot) => void) => {
+    const handler = (_event: IpcRendererEvent, snapshot: import('../src/types/global').ScanQueueSnapshot) => callback(null, snapshot);
+    ipcRenderer.on('queue:updated', handler);
+    return () => { ipcRenderer.removeListener('queue:updated', handler); };
+  },
+
   // Storage & History
   getEndpoints: (scanId: string, options: {page?:number;search?:string}) => ipcRenderer.invoke('inventory:list',scanId,options),
   prepareTestingWorkflow: (reference: import('../src/types/workflow').WorkflowRef, tool?: string) => ipcRenderer.invoke('inventory:prepare',reference,tool),
   getWorkflowRuns: (scanId: string) => ipcRenderer.invoke('inventory:runs',scanId),
   getHistory: () => ipcRenderer.invoke('storage:getHistory'),
+  getHistoryPage: (options?: { page?: number; limit?: number; search?: string; status?: string }) => ipcRenderer.invoke('storage:getHistoryPage', options),
+  getScan: (scanId: string) => ipcRenderer.invoke('storage:getScan', scanId),
+  getBaselineCandidates: (scanId: string) => ipcRenderer.invoke('baseline:candidates', scanId),
   getFindingsPaginated: (scanId: string, options: Record<string, unknown>) => ipcRenderer.invoke('storage:getFindingsPaginated', scanId, options),
+  importFindings: (input: { scanId: string; format: 'json' | 'csv'; content: string; sourceName?: string }) => ipcRenderer.invoke('findings:import', input),
   setTriageDecision: (input: import('../src/types/triage').TriageInput) => ipcRenderer.invoke('triage:set', input),
   getTriageDecisions: (scanId?: string) => ipcRenderer.invoke('triage:list', scanId),
   compareBaseline: (currentScanId: string, baselineScanId: string) => ipcRenderer.invoke('baseline:compare', currentScanId, baselineScanId),
   openReportFolder: (scanId: string) => ipcRenderer.invoke('storage:openFolder', scanId),
   deleteScan: (scanId: string) => ipcRenderer.invoke('storage:deleteScan', scanId),
   clearAllScans: () => ipcRenderer.invoke('storage:clearAllScans'),
-  exportReport: (scanId: string, format: 'html' | 'md' | 'json' | 'sarif' | 'pdf') => ipcRenderer.invoke('report:export', scanId, format),
+  exportReport: (scanId: string, format: 'html' | 'md' | 'json' | 'sarif' | 'pdf' | 'csv') => ipcRenderer.invoke('report:export', scanId, format),
   getReportStats: (scanId: string) => ipcRenderer.invoke('report:getStats', scanId),
   
   // Settings
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (settings: Record<string, unknown>) => ipcRenderer.invoke('settings:save', settings),
+  testWebhook: () => ipcRenderer.invoke('notification:testWebhook'),
+
+  // Risk trend & exploit intelligence
+  getRiskTargets: () => ipcRenderer.invoke('risk:getTargets'),
+  getRiskTrend: (options?: { target?: string; limit?: number }) => ipcRenderer.invoke('risk:getTrend', options),
+  refreshRiskEnrichment: (target?: string) => ipcRenderer.invoke('risk:refresh', target),
+
+  // Screenshot evidence
+  getScreenshots: (scanId: string) => ipcRenderer.invoke('screenshots:list', scanId),
+  getScreenshotData: (scanId: string, screenshotId: number) => ipcRenderer.invoke('screenshots:data', scanId, screenshotId),
+  captureScreenshots: (scanId: string) => ipcRenderer.invoke('screenshots:capture', scanId),
+  onScanScreenshots: (callback: (event: unknown, data: { scanId: string; summary: import('../src/types/global').ScreenshotCaptureSummary }) => void) => {
+    const handler = (_event: IpcRendererEvent, data: { scanId: string; summary: import('../src/types/global').ScreenshotCaptureSummary }) => callback(null, data);
+    ipcRenderer.on('scan:screenshots', handler);
+    return () => { ipcRenderer.removeListener('scan:screenshots', handler); };
+  },
+
+  // Managed wordlists
+  getWordlists: () => ipcRenderer.invoke('wordlists:list'),
+  importWordlist: () => ipcRenderer.invoke('wordlists:import'),
+  setActiveWordlist: (name: string | null) => ipcRenderer.invoke('wordlists:setActive', name),
+  deleteWordlist: (name: string) => ipcRenderer.invoke('wordlists:delete', name),
+  openWordlistsFolder: () => ipcRenderer.invoke('wordlists:openFolder'),
 
   // AI Service
   analyzeLogs: (logs: string, prompt: string) => ipcRenderer.invoke('ai:analyzeLogs', logs, prompt),
@@ -122,6 +166,15 @@ contextBridge.exposeInMainWorld('api', {
   createBackup: () => ipcRenderer.invoke('db:createBackup'),
   listBackups: () => ipcRenderer.invoke('db:listBackups'),
   enforceRetention: (maxDays?: number, maxTotalBytes?: number) => ipcRenderer.invoke('db:enforceRetention', maxDays, maxTotalBytes),
+  restoreBackup: (filename: string) => ipcRenderer.invoke('db:restoreBackup', filename),
+
+  // Scan artifact storage maintenance
+  getStorageUsage: () => ipcRenderer.invoke('maintenance:getStorageUsage'),
+  enforceArtifactRetention: () => ipcRenderer.invoke('maintenance:enforceRetention'),
+
+  // Audit trail
+  getAuditEvents: (options?: { page?: number; limit?: number; category?: string; action?: string }) => ipcRenderer.invoke('audit:list', options),
+  getAuditCategories: () => ipcRenderer.invoke('audit:categories'),
 
   // Request Workspace & Dataflow
   importRawHttp: (rawText: string, defaultHost?: string) => ipcRenderer.invoke('workspace:importRawHttp', rawText, defaultHost),
@@ -131,7 +184,9 @@ contextBridge.exposeInMainWorld('api', {
   buildToolPreview: (tool: string, req: Record<string, unknown>, authHeader?: string) => ipcRenderer.invoke('workspace:buildToolPreview', tool, req, authHeader),
 
   // Auth Profiles & Vault
+  getAuthProfiles: () => ipcRenderer.invoke('auth:listProfiles'),
   createAuthProfile: (params: Record<string, unknown>) => ipcRenderer.invoke('auth:createProfile', params),
+  deleteAuthProfile: (profileId: string) => ipcRenderer.invoke('auth:deleteProfile', profileId),
   validateAuthSession: (profileId: string) => ipcRenderer.invoke('auth:validateSession', profileId),
 
   // Engagement Scope
@@ -141,6 +196,8 @@ contextBridge.exposeInMainWorld('api', {
   getDockerStatus: () => ipcRenderer.invoke('docker:getStatus'),
   startDocker: () => ipcRenderer.invoke('docker:start'),
 
-  // Application Version
+  // Application Version & Update Readiness
   getAppVersion: () => ipcRenderer.invoke('app:getVersion'),
+  getAppBuildInfo: () => ipcRenderer.invoke('update:getBuildInfo'),
+  checkAppUpdates: () => ipcRenderer.invoke('update:check'),
 });

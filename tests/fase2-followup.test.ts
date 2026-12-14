@@ -355,5 +355,127 @@ test('host discovery is scoped, deduplicated and fed to downstream engines throu
   assert.ok(httpxArgs.includes('-l') && httpxArgs.includes(hostsFile as string));
   assert.ok(naabuArgs.includes('-list') && naabuArgs.includes(hostsFile as string));
 
+  // Unverified alterx guesses must feed dnsx without polluting discovered_hosts.txt
+  const alterxCtx = { ...ctx, scannerName: 'alterx' };
+  fs.writeFileSync(alterxCtx.outputFile, 'guess1.example.com\nguess2.example.com\nevil.test\n');
+  const candidates = hostInventory.captureDiscoveredHosts(alterxCtx);
+  assert.deepEqual(candidates, ['example.com', 'guess1.example.com', 'guess2.example.com']);
+  assert.deepEqual(fs.readFileSync(hostsFile as string, 'utf8').split(/\r?\n/).filter(Boolean), hosts, 'alterx must not pollute verified discovered_hosts.txt');
+  const dnsxCombinedArgs = ScannerAdapters.dnsx.getCommandArgs({ ...ctx, scannerName: 'dnsx' });
+  assert.ok(dnsxCombinedArgs.includes('-l') && dnsxCombinedArgs[1].endsWith('dnsx_targets.txt'));
+
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('sslyze omits --slow_connection by default and dalfox catalog uses --version', async () => {
+  const { toolCatalog } = await import('../electron/services/catalog');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sslyze-args-'));
+  try {
+    const ctx = fixture(dir, 'sslyze');
+    const fastArgs = ScannerAdapters.sslyze.getCommandArgs(ctx);
+    assert.ok(!fastArgs.includes('--slow_connection'));
+    const slowArgs = ScannerAdapters.sslyze.getCommandArgs({ ...ctx, config: { sslyzeSlowConnection: true } });
+    assert.ok(slowArgs.includes('--slow_connection'));
+
+    const dalfoxManifest = toolCatalog.get('dalfox');
+    assert.equal(dalfoxManifest?.versionFlag, '--version');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('dnsx filters NXDOMAIN from findings and discovered_hosts; whatweb and zap include network timeout hardening', async () => {
+  const hostInventory = await import('../electron/services/hostInventory');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dnsx-nxdomain-'));
+  try {
+    const ctx = fixture(dir, 'dnsx');
+    const args = ScannerAdapters.dnsx.getCommandArgs(ctx);
+    assert.ok(args.includes('-rcode') && args.includes('noerror'));
+
+    fs.writeFileSync(ctx.jsonFile, [
+      JSON.stringify({ host: 'example.com', status_code: 'NOERROR', a: ['93.184.216.34'] }),
+      JSON.stringify({ host: 'nxdomain.example.com', status_code: 'NXDOMAIN', status_code_raw: 3 }),
+      ''
+    ].join('\n'));
+
+    const resolvedHosts = hostInventory.captureDiscoveredHosts(ctx);
+    assert.deepEqual(resolvedHosts, ['example.com']);
+
+    const dnsFindings = ScannerAdapters.dnsx.parseFindings(ctx);
+    assert.equal(dnsFindings.length, 1);
+    assert.equal(dnsFindings[0].url, 'example.com');
+
+    const wwArgs = ScannerAdapters.whatweb.getCommandArgs(fixture(dir, 'whatweb'));
+    assert.ok(wwArgs.some(a => a.startsWith('--open-timeout=')));
+    assert.ok(wwArgs.some(a => a.startsWith('--read-timeout=')));
+    assert.ok(wwArgs.some(a => a.startsWith('--max-threads=')));
+
+    const zapArgs = ScannerAdapters.zap.getCommandArgs({ ...fixture(dir, 'zap'), timestamp: '20261024T000000000Z' });
+    assert.ok(zapArgs.includes('network.connection.timeoutInSecs=60'));
+    assert.ok(zapArgs.includes('connection.timeoutInSecs=60'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('endpointInventory excludes static js/txt, avoids false OpenAPI schema matches, and ranks live endpoints ahead of gau', async () => {
+  const { dbService } = await import('../electron/services/database');
+  const { endpointInventory } = await import('../electron/services/endpointInventory');
+  const scanId = 'openapi-filter-fixture';
+  const scanDir = path.join(os.homedir(), 'Documents', 'SecOpsScans', 'reports', scanId);
+  fs.mkdirSync(scanDir, { recursive: true });
+  try {
+    dbService.insertScan(scanId, 'https://example.com/app/', 'COMPLETED', new Date().toISOString(), {});
+    endpointInventory.insert(scanId, 'https://example.com/app/', 'gau', [
+      { url: 'https://example.com/.well-known/ai-plugin.json', method: 'GET', parameters: [] },
+      { url: 'https://example.com/package.json', method: 'GET', parameters: [] },
+      { url: 'https://example.com/static/jquery.js?v=123', method: 'GET', parameters: ['v'] },
+      { url: 'https://example.com/legacy.php?a=1&b=2&c=3', method: 'GET', parameters: ['a', 'b', 'c'] }
+    ]);
+    endpointInventory.insert(scanId, 'https://example.com/app/', 'katana', [
+      { url: 'https://example.com/app/search?q=test', method: 'GET', parameters: ['q'] }
+    ]);
+
+    assert.equal(endpointInventory.findDiscoveredOpenApiSchema(scanId), null);
+
+    const parameterized = endpointInventory.getParameterizedEndpoints(scanId);
+    assert.equal(parameterized[0].url, 'https://example.com/app/search?q=test');
+    assert.ok(parameterized.some(e => e.url.includes('legacy.php')));
+    assert.ok(!parameterized.some(e => e.url.includes('jquery.js')));
+
+    const endpointsTxt = fs.readFileSync(path.join(scanDir, 'discovered_endpoints.txt'), 'utf8');
+    assert.ok(!endpointsTxt.includes('jquery.js'));
+
+    endpointInventory.insert(scanId, 'https://example.com/app/', 'katana', [
+      { url: 'https://example.com/api/openapi.yaml', method: 'GET', parameters: [] }
+    ]);
+    assert.equal(endpointInventory.findDiscoveredOpenApiSchema(scanId), 'https://example.com/api/openapi.yaml');
+  } finally {
+    dbService.deleteScan(scanId);
+    fs.rmSync(scanDir, { recursive: true, force: true });
+  }
+});
+
+test('sstimap defaults to non-blind RE techniques while preserving explicit override', async () => {
+  const { activeAdapters } = await import('../electron/services/scanners/activeValidation');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sstimap-re-'));
+  try {
+    const ctx = {
+      ...fixture(dir, 'sstimap'),
+      targetUrl: 'https://example.com/item?id=1',
+      config: { activeValidation: { scopeOrigin: 'https://example.com', parameters: ['id'], timeoutMinutes: 5, delaySeconds: 1 } }
+    };
+    const defaultArgs = activeAdapters.sstimap.getCommandArgs(ctx);
+    const rIdx = defaultArgs.indexOf('-r');
+    assert.ok(rIdx >= 0 && defaultArgs[rIdx + 1] === 'RE');
+
+    const customArgs = activeAdapters.sstimap.getCommandArgs({
+      ...ctx,
+      config: { ...ctx.config, sstimapTechniques: 'REBT' }
+    });
+    const customIdx = customArgs.indexOf('-r');
+    assert.ok(customIdx >= 0 && customArgs[customIdx + 1] === 'REBT');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

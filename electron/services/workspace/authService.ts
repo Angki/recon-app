@@ -38,8 +38,12 @@ export interface AuthProfile {
   updatedAt: string;
 }
 
-export class AuthSessionError extends Error {
-  public readonly code: 'AUTH_EXPIRED' | 'AUTH_INVALID' | 'AUTH_VAULT_MISSING';
+export interface PersistedAuthProfile {
+  profile: AuthProfile;
+  rawSecret: string;
+}
+
+export class AuthSessionError extends Error {  public readonly code: 'AUTH_EXPIRED' | 'AUTH_INVALID' | 'AUTH_VAULT_MISSING';
   constructor(code: 'AUTH_EXPIRED' | 'AUTH_INVALID' | 'AUTH_VAULT_MISSING', message: string) {
     super(message);
     this.name = 'AuthSessionError';
@@ -107,6 +111,35 @@ export class AuthService {
 
   getProfile(id: string): AuthProfile | undefined {
     return this.profiles.get(id);
+  }
+
+  listProfiles(): AuthProfile[] {
+    return Array.from(this.profiles.values());
+  }
+
+  removeProfile(id: string): boolean {
+    const profile = this.profiles.get(id);
+    if (!profile) return false;
+    secureVault.deleteSecret(profile.secretRef);
+    return this.profiles.delete(id);
+  }
+
+  exportProfiles(): PersistedAuthProfile[] {
+    return this.listProfiles().map(profile => ({
+      profile,
+      rawSecret: secureVault.getSecret(profile.secretRef) || ''
+    }));
+  }
+
+  hydrate(records: PersistedAuthProfile[]): void {
+    for (const profile of this.profiles.values()) {
+      secureVault.deleteSecret(profile.secretRef);
+    }
+    this.profiles.clear();
+    for (const record of records) {
+      secureVault.storeSecret(record.profile.secretRef, record.rawSecret);
+      this.profiles.set(record.profile.id, record.profile);
+    }
   }
 
   /**

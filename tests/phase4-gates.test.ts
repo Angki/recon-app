@@ -145,7 +145,7 @@ test('Gate Phase 4: SARIF 2.1.0 Spec Compliance & Report Assurance', async (t) =
     const md = fs.readFileSync(mdPath, 'utf8');
     assert.equal(md.includes('Risk Score is an internal operational index'), true);
     assert.equal(md.includes('## Engine Coverage Matrix'), true);
-    assert.equal(md.toLowerCase().includes('**evidence:**'), true);
+    assert.equal(md.toLowerCase().includes('**evidence (secrets redacted):**'), true);
 
     const json = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
     assert.ok(json.scoringNotice);

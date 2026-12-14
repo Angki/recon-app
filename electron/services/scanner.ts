@@ -5,6 +5,8 @@ import { settingsStore } from './settings';
 import { toolManager } from './toolManager';
 import { dbService } from './database';
 import path from 'path';
+import http from 'http';
+import https from 'https';
 import { getAdapter, hasAdapter } from './scanners/registry';
 import type { ScannerContext, IScannerAdapter } from './scanners/types';
 import fs from 'fs';
@@ -15,6 +17,7 @@ import { HOST_SOURCE_SCANNERS, captureDiscoveredHosts } from './hostInventory';
 import { resolveTarget, validateToolsForTarget } from './target/targetValidator';
 import { ScopeEnforcer, type EngagementScope } from './workspace/scopeEnforcement';
 import { authService } from './workspace/authService';
+import { parseAuthHeader, sanitizeConfigForPersistence } from './scanConfig';
 import { ProvenanceTracker, type InputProvenance } from './workspace/provenance';
 import { processLock } from './platform/processLock';
 import { containerLifecycle } from './platform/containerLifecycle';
@@ -23,6 +26,7 @@ import { evaluateEngineOutcome } from './scanners/outcome';
 import { runHttpPosture } from './scanners/httpPosture';
 import { correlateServiceAdvisories } from './correlation/advisories';
 import { planExecution } from './pipeline/executionPlan';
+import { buildNetworkEnvironment } from './platform/networkEnv';
 
 /** Safely send IPC to renderer — no-op if the window was already closed */
 function safeSend(sender: Electron.WebContents, channel: string, data: unknown) {
@@ -31,21 +35,67 @@ function safeSend(sender: Electron.WebContents, channel: string, data: unknown) 
   }
 }
 
-/** Build per-request headers from the validated auth profile. Never logs the secret. */
-function authHeadersFromConfig(config?: Record<string, unknown>): Record<string, string> {
-  const raw = config?.resolvedAuthHeader;
-  if (typeof raw !== 'string') return {};
-  const header = raw.trim();
-  if (!header) return {};
-  const separator = header.indexOf(':');
-  if (separator > 0 && /^[A-Za-z0-9-]+$/.test(header.slice(0, separator).trim())) {
-    return { [header.slice(0, separator).trim()]: header.slice(separator + 1).trim() };
-  }
-  return { Authorization: header };
-}
-
 /** Engines whose output can fingerprint products for advisory correlation. */
 const ADVISORY_SOURCE_SCANNERS = new Set(['nmap', 'whatweb', 'httpx', 'tlsx', 'cmseek', 'wpscan', 'nikto', 'nuclei']);
+const MAX_CONCURRENT_SCANNERS = 6;
+const CONCURRENT_LAUNCH_STAGGER_MS = 150;
+
+/**
+ * Lightweight reachability probe used to avoid spending minutes fuzzing
+ * stale 404/410 Wayback/CommonCrawl (`gau`) URLs during auto-cascade.
+ */
+function isEndpointReachable(urlStr: string, authHeaders: Record<string, string> = {}, timeoutMs = 5000): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    try {
+      const parsed = new URL(urlStr);
+      const client = parsed.protocol === 'https:' ? https : http;
+      const req = client.request(parsed, {
+        method: 'GET',
+        timeout: timeoutMs,
+        headers: {
+          'User-Agent': 'ReconApp-Verifier/1.0',
+          ...authHeaders
+        },
+        ...(parsed.protocol === 'https:' ? { rejectUnauthorized: false } : {})
+      }, (res) => {
+        res.resume();
+        const code = res.statusCode ?? 0;
+        // Treat 404/410 as dead historical URLs; keep 2xx, 3xx, auth gates (401/403), 405, 429, and 5xx
+        done(code > 0 && code !== 404 && code !== 410);
+      });
+      req.on('timeout', () => { req.destroy(); done(false); });
+      req.on('error', () => done(false));
+      req.end();
+    } catch {
+      done(false);
+    }
+  });
+}
+
+async function runWithConcurrencyPool<T>(
+  items: T[],
+  limit: number,
+  staggerMs: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async (_, workerId) => {
+    if (workerId > 0 && staggerMs > 0) {
+      await new Promise(r => setTimeout(r, workerId * staggerMs));
+    }
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      await worker(items[idx]);
+    }
+  });
+  await Promise.allSettled(workers);
+}
 
 class IpcBatcher {
   private buffer: Map<string, string> = new Map();
@@ -132,6 +182,7 @@ export const TOOL_PIPELINE_PRIORITY: Record<string, number> = {
 
 export class ScannerService {
   private activeScans: Map<string, { [scanner: string]: ChildProcess }> = new Map();
+  private scanFinishedListeners = new Set<(event: { scanId: string; target: string; status: string }) => void>();
   private scanRemainingTools: Map<string, Set<string>> = new Map();
   private scanStats: Map<string, Record<string, Record<string, number>>> = new Map();
   private statEmitIntervals: Map<string, NodeJS.Timeout> = new Map();
@@ -236,8 +287,19 @@ export class ScannerService {
         }
       }
 
-      // Authentication session health validation
+      // Authentication session health validation. Secrets stay in memory only.
+      let resolvedAuthHeader = '';
+      let resolvedAuthHeaders: Record<string, string> = {};
       if (config.authProfileId && typeof config.authProfileId === 'string') {
+        try {
+          const { ensureAuthProfilesLoaded } = await import('./workspace/authVault');
+          await ensureAuthProfilesLoaded();
+        } catch (err: unknown) {
+          return {
+            success: false,
+            error: `Auth vault could not be unlocked: ${err instanceof Error ? err.message : String(err)}`
+          };
+        }
         const profile = authService.getProfile(config.authProfileId);
         if (!profile) {
           return {
@@ -247,7 +309,8 @@ export class ScannerService {
         }
         try {
           const authLaunch = await authService.validateSessionForLaunch(profile);
-          config.resolvedAuthHeader = authLaunch.resolvedHeader;
+          resolvedAuthHeader = authLaunch.resolvedHeader;
+          resolvedAuthHeaders = parseAuthHeader(resolvedAuthHeader);
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           return {
@@ -340,7 +403,7 @@ export class ScannerService {
         domain,
         startTime: new Date().toISOString(),
         status: 'RUNNING',
-        config: { ...config, tools: toolsToRun },
+        config: sanitizeConfigForPersistence({ ...config, tools: toolsToRun }),
       });
 
       // Docker Auto-Start Orchestration:
@@ -357,7 +420,7 @@ export class ScannerService {
         if (!isRunning) {
           const autoStartRes = await dockerService.ensureDockerReady((msg) => {
             safeSend(sender, 'scan:output', { scanId, scanner: 'system', type: 'stdout', message: `[SYSTEM] ${msg}\n` });
-          }, 45000);
+          }, 60000);
 
           if (!autoStartRes.ready) {
             processLock.releaseLocks(scanId);
@@ -370,7 +433,7 @@ export class ScannerService {
               endTime: new Date().toISOString(),
               status: 'FAILED',
               error: errMsg,
-              config: { ...config, tools: toolsToRun },
+              config: sanitizeConfigForPersistence({ ...config, tools: toolsToRun }),
             });
             dbService.updateScanStatus(scanId, 'FAILED', new Date().toISOString());
             return {
@@ -398,21 +461,89 @@ export class ScannerService {
 
       // Built-in posture checks run independently of external CLIs, so every scan
       // has baseline header/cookie coverage even when DAST engines are unavailable.
-      void this.runPostureEngine(sender, scanId, targetUrl, authHeadersFromConfig(config));
+      void this.runPostureEngine(
+        sender,
+        scanId,
+        targetUrl,
+        resolvedAuthHeaders,
+        config.scope && typeof config.scope === 'object' ? config.scope as EngagementScope : undefined
+      );
 
       const launchTool = (tool: string) => {
         const outDir = tool === 'nuclei' ? nucleiDir : tool === 'wapiti' ? wapitiDir : scanDir;
-        return this.runGenericTool(sender, scanId, targetUrl, domain, tool, toolBinaries[tool], outDir, config);
+        return this.runGenericTool(
+          sender, scanId, targetUrl, domain, tool, toolBinaries[tool], outDir,
+          config, resolvedAuthHeaders, resolvedAuthHeader
+        );
       };
       const runStaged = async () => {
         for (const tool of executionPlan.staged) {
           if (this.stoppedScans.has(scanId)) break;
-          await launchTool(tool);
+          try {
+            await launchTool(tool);
+          } catch (toolErr) {
+            logger.error(`Error launching tool ${tool} in staged pipeline:`, toolErr);
+            await storage.updateStatus(scanId, tool, 'FAILED', {
+              reason: `Failed during execution launch: ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`
+            });
+            safeSend(sender, 'scan:status', { scanId, scanner: tool, status: 'FAILED' });
+            const remaining = this.scanRemainingTools.get(scanId);
+            if (remaining) remaining.delete(tool);
+            this.cleanupScanSession(scanId);
+          }
         }
       };
 
       if (executionMode === 'concurrent') {
-        for (const tool of executionPlan.parallel) void launchTool(tool);
+        const endpointProducers = new Set(['katana', 'gau', 'ffuf', 'arjun']);
+        const endpointConsumers = new Set(['dalfox', 'schemathesis', 'sqlmap', 'commix', 'sstimap', 'jwt_tool']);
+        const parallelProducers = executionPlan.parallel.filter(t => endpointProducers.has(t));
+        const parallelIndependent = executionPlan.parallel.filter(t => !endpointProducers.has(t) && !endpointConsumers.has(t));
+        const parallelConsumers = executionPlan.parallel.filter(t => endpointConsumers.has(t));
+
+        // Bound concurrency so 15+ simultaneous scanners don't overwhelm target firewalls/nginx limit_conn,
+        // while prioritizing endpoint producers first so consumers start sooner.
+        const producerTaskMap = new Map<string, Promise<void>>();
+        const producerResolvers = new Map<string, () => void>();
+        for (const t of parallelProducers) {
+          producerTaskMap.set(t, new Promise<void>(res => producerResolvers.set(t, res)));
+        }
+
+        const parallelWorkQueue = [...parallelProducers, ...parallelIndependent];
+        void runWithConcurrencyPool(parallelWorkQueue, MAX_CONCURRENT_SCANNERS, CONCURRENT_LAUNCH_STAGGER_MS, async (tool) => {
+          if (this.stoppedScans.has(scanId)) {
+            producerResolvers.get(tool)?.();
+            return;
+          }
+          try {
+            await launchTool(tool);
+          } finally {
+            producerResolvers.get(tool)?.();
+          }
+        });
+
+        if (parallelConsumers.length > 0) {
+          if (parallelProducers.length > 0) {
+            safeSend(sender, 'scan:output', {
+              scanId,
+              scanner: 'system',
+              type: 'stdout',
+              message: `[DISCOVERY] Endpoint consumers (${parallelConsumers.join(', ')}) queued until endpoint discovery (${parallelProducers.join(', ')}) finishes.\n`
+            });
+            for (const tool of parallelConsumers) {
+              safeSend(sender, 'scan:status', { scanId, scanner: tool, status: 'QUEUED' });
+              void storage.updateStatus(scanId, tool, 'QUEUED');
+            }
+          }
+          void Promise.allSettled(Array.from(producerTaskMap.values())).then(() => {
+            if (this.stoppedScans.has(scanId)) return;
+            void runWithConcurrencyPool(parallelConsumers, MAX_CONCURRENT_SCANNERS, CONCURRENT_LAUNCH_STAGGER_MS, async (tool) => {
+              if (this.stoppedScans.has(scanId)) return;
+              await launchTool(tool);
+            });
+          });
+        }
+
         if (executionPlan.staged.length > 0) {
           if (executionPlan.staged.length > 1) {
             safeSend(sender, 'scan:output', {
@@ -458,8 +589,45 @@ export class ScannerService {
     this.cleanupScanSession(scanId);
   }
 
+  /**
+   * ZAP keeps a full add-on/session home (often 150-200 MB) per scan. The JSON
+   * report is already parsed at this point, so remove the transient home unless
+   * an operator explicitly asks to keep it for debugging.
+   */
+  private cleanupZapSessionArtifacts(context: ScannerContext) {
+    if (process.env.RECON_KEEP_ZAP_ARTIFACTS === '1') return;
+    try {
+      for (const entry of fs.readdirSync(context.outDir)) {
+        if (!entry.startsWith('zap_home_')) continue;
+        fs.rmSync(path.join(context.outDir, entry), { recursive: true, force: true });
+      }
+      logger.info(`Removed transient ZAP session artifacts for scan ${context.scanId}`);
+    } catch (err: unknown) {
+      logger.warn(`Could not remove ZAP session artifacts for ${context.scanId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  onScanFinished(listener: (event: { scanId: string; target: string; status: string }) => void): () => void {
+    this.scanFinishedListeners.add(listener);
+    return () => this.scanFinishedListeners.delete(listener);
+  }
+
+  private emitScanFinished(scanId: string) {
+    const scan = dbService.getScanById(scanId);
+    if (!scan) return;
+    const event = { scanId, target: String(scan.target || ''), status: String(scan.status || 'UNKNOWN') };
+    for (const listener of this.scanFinishedListeners) {
+      try {
+        listener(event);
+      } catch (err: unknown) {
+        logger.warn(`Scan-finished listener failed for ${scanId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
   /** Release scan-level resources once every requested engine reached a terminal state. */
   private cleanupScanSession(scanId: string, exceptProc?: ChildProcess, force = false) {
+    if (!this.activeScans.has(scanId)) return;
     const remaining = this.scanRemainingTools.get(scanId);
     if (!force && remaining && remaining.size > 0) return;
     if (!force) {
@@ -479,13 +647,15 @@ export class ScannerService {
     this.scanRemainingTools.delete(scanId);
     this.scanStats.delete(scanId);
     setTimeout(() => this.stoppedScans.delete(scanId), 10000);
+    this.emitScanFinished(scanId);
   }
 
   private async runPostureEngine(
     sender: Electron.WebContents,
     scanId: string,
     targetUrl: string,
-    authHeaders: Record<string, string>
+    authHeaders: Record<string, string>,
+    scope?: EngagementScope
   ) {
     safeSend(sender, 'scan:status', { scanId, scanner: 'posture', status: 'RUNNING' });
     await storage.updateStatus(scanId, 'posture', 'RUNNING');
@@ -497,7 +667,7 @@ export class ScannerService {
     });
 
     const startedAt = Date.now();
-    const result = await runHttpPosture(scanId, targetUrl, authHeaders);
+    const result = await runHttpPosture(scanId, targetUrl, authHeaders, scope);
     const durationMs = Date.now() - startedAt;
     const details = { reason: result.reason, resultCount: result.resultCount, durationMs };
     await storage.updateStatus(scanId, 'posture', result.status, details);
@@ -527,9 +697,12 @@ export class ScannerService {
     scannerName: string,
     bin: string,
     outDir: string,
-    config?: Record<string, unknown>
+    config?: Record<string, unknown>,
+    authHeaders: Record<string, string> = {},
+    resolvedAuthHeader = ''
   ): Promise<void> {
     return new Promise((resolve) => {
+      void (async () => {
       let effectiveTargetUrl = targetUrl;
       let effectiveConfig = config;
 
@@ -540,14 +713,26 @@ export class ScannerService {
         if (['sqlmap', 'commix', 'sstimap'].includes(scannerName)) {
           if (!params.length) {
             const discovered = endpointInventory.getParameterizedEndpoints(scanId);
-            if (discovered.length > 0) {
-              const chosen = discovered[0];
+            let chosen: typeof discovered[number] | undefined;
+            let hadDeadHistoricalOnly = false;
+            for (const candidate of discovered) {
+              const hasLiveSource = candidate.sources.some(s => s !== 'gau');
+              if (hasLiveSource || (await isEndpointReachable(candidate.url, authHeaders))) {
+                chosen = candidate;
+                break;
+              }
+              hadDeadHistoricalOnly = true;
+            }
+            if (chosen) {
+              const selectedParams = scannerName === 'sstimap' && chosen.parameters.length > 2
+                ? chosen.parameters.slice(0, 2)
+                : chosen.parameters;
               effectiveTargetUrl = chosen.url;
               effectiveConfig = {
                 ...config,
                 activeValidation: {
                   ...(activeConf || { timeoutMinutes: 10, delaySeconds: 1, scopeOrigin: new URL(targetUrl).origin }),
-                  parameters: chosen.parameters,
+                  parameters: selectedParams,
                   scopeOrigin: new URL(chosen.url).origin
                 }
               };
@@ -555,19 +740,20 @@ export class ScannerService {
                 scanId,
                 scanner: scannerName,
                 type: 'stdout',
-                message: `[${scannerName.toUpperCase()} AUTO-CHAIN] 🎯 Discovered URL automatically cascaded: ${chosen.url} (Testing parameters: ${chosen.parameters.join(', ')})\n`
+                message: `[${scannerName.toUpperCase()} AUTO-CHAIN] 🎯 Discovered URL automatically cascaded: ${chosen.url} (Testing parameters: ${selectedParams.join(', ')})\n`
               });
             } else {
+              const skipReason = hadDeadHistoricalOnly
+                ? 'Discovered historical parameterized URLs returned HTTP 404/410 or were unreachable; active testing skipped.'
+                : 'No GET query parameters were discovered during crawling; active testing was not applicable.';
               safeSend(sender, 'scan:output', {
                 scanId,
                 scanner: scannerName,
                 type: 'stdout',
-                message: `[${scannerName.toUpperCase()} AUTO-CHAIN] ℹ️ No GET query parameters were discovered during crawl. Active testing safely skipped for ${scannerName}.\n`
+                message: `[${scannerName.toUpperCase()} AUTO-CHAIN] ℹ️ ${hadDeadHistoricalOnly ? skipReason : `No GET query parameters were discovered during crawl. Active testing safely skipped for ${scannerName}.`}\n`
               });
-              void (async () => {
-                await this.markEngineSkipped(sender, scanId, scannerName, 'No GET query parameters were discovered during crawling; active testing was not applicable.');
-                resolve();
-              })();
+              await this.markEngineSkipped(sender, scanId, scannerName, skipReason);
+              resolve();
               return;
             }
           }
@@ -575,8 +761,8 @@ export class ScannerService {
           let token = (config?.token as string | undefined);
           if (!token) {
             token = endpointInventory.findDiscoveredJwtToken(scanId) || undefined;
-            if (!token && typeof config?.resolvedAuthHeader === 'string') {
-              const match = config.resolvedAuthHeader.match(/Bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/i);
+            if (!token && resolvedAuthHeader) {
+              const match = resolvedAuthHeader.match(/Bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/i);
               if (match) token = match[1];
             }
           }
@@ -595,10 +781,8 @@ export class ScannerService {
               type: 'stdout',
               message: `[JWT_TOOL AUTO-CHAIN] ℹ️ No JWT token was supplied or discovered in session traffic. Testing safely skipped for jwt_tool.\n`
             });
-            void (async () => {
-              await this.markEngineSkipped(sender, scanId, 'jwt_tool', 'No JWT token was supplied or discovered in session traffic; JWT testing was not applicable.');
-              resolve();
-            })();
+            await this.markEngineSkipped(sender, scanId, 'jwt_tool', 'No JWT token was supplied or discovered in session traffic; JWT testing was not applicable.');
+            resolve();
             return;
           }
         }
@@ -623,10 +807,8 @@ export class ScannerService {
               type: 'stdout',
               message: `[SCHEMATHESIS AUTO-CHAIN] ℹ️ Target is not an API specification endpoint and no OpenAPI/Swagger schema was discovered. Fuzzing safely skipped for schemathesis.\n`
             });
-            void (async () => {
-              await this.markEngineSkipped(sender, scanId, 'schemathesis', 'Target is not an API specification endpoint and no OpenAPI/Swagger schema was discovered; schema fuzzing was not applicable.');
-              resolve();
-            })();
+            await this.markEngineSkipped(sender, scanId, 'schemathesis', 'Target is not an API specification endpoint and no OpenAPI/Swagger schema was discovered; schema fuzzing was not applicable.');
+            resolve();
             return;
           }
         }
@@ -641,7 +823,7 @@ export class ScannerService {
         scanId, targetUrl: effectiveTargetUrl, domain, scannerName, bin, outDir, config: effectiveConfig,
         timestamp, outputFile, jsonFile, xmlFile, sender,
         settings: settingsStore.get(),
-        authHeaders: authHeadersFromConfig(effectiveConfig)
+        authHeaders
       };
 
     const startedAt = Date.now();
@@ -654,12 +836,12 @@ export class ScannerService {
     adapter = getAdapter(scannerName);
     const args = adapter.getCommandArgs(context);
     
-    let env: NodeJS.ProcessEnv = { 
+    let env: NodeJS.ProcessEnv = buildNetworkEnvironment(context.settings, {
       ...process.env,
       PYTHONUNBUFFERED: '1',
       PYTHONIOENCODING: 'utf-8',
       PYTHONUTF8: '1'
-    };
+    });
     if (adapter.getEnv) {
       env = adapter.getEnv(context, env);
     }
@@ -777,8 +959,9 @@ export class ScannerService {
 
     // Per-tool execution timeout safeguard
     let timedOut = false;
+    const activePlanTimeout = (effectiveConfig?.activeValidation as { timeoutMinutes?: number } | undefined)?.timeoutMinutes;
     const timeoutMs = isActiveValidationTool(scannerName)
-      ? validateActiveConfig(targetUrl, config?.activeValidation, [scannerName]).timeoutMinutes * 60_000
+      ? (typeof activePlanTimeout === 'number' && activePlanTimeout > 0 ? activePlanTimeout * 60_000 : 600_000)
       : (typeof config?.timeoutMinutes === 'number' && config.timeoutMinutes > 0)
       ? config.timeoutMinutes * 60 * 1000
       : toolCatalog.getTimeout(scannerName);
@@ -804,6 +987,8 @@ export class ScannerService {
     ) => {
       if (finalized) return;
       finalized = true;
+
+      if (scannerName === 'zap') this.cleanupZapSessionArtifacts(context);
 
       // Await persistence before emitting success/completion event
       await storage.updateStatus(scanId, scannerName, finalStatus, { ...details, exitCode: details.exitCode ?? code });
@@ -890,6 +1075,17 @@ export class ScannerService {
         durationMs: outcome.durationMs
       });
     });
+      })().catch(async (err: unknown) => {
+        logger.error(`Unexpected error preparing ${scannerName}:`, err);
+        await storage.updateStatus(scanId, scannerName, 'FAILED', {
+          reason: `Preparation failure: ${err instanceof Error ? err.message : String(err)}`
+        });
+        safeSend(sender, 'scan:status', { scanId, scanner: scannerName, status: 'FAILED' });
+        const remaining = this.scanRemainingTools.get(scanId);
+        if (remaining) remaining.delete(scannerName);
+        this.cleanupScanSession(scanId);
+        resolve();
+      });
   });
 }
 

@@ -3,6 +3,7 @@ import {useNavigate} from 'react-router-dom';
 import {useScanStore} from '../stores/useScanStore';
 import type {EndpointRecord,WorkflowRun} from '../types/workflow';
 import VulnerabilityTable from '../components/VulnerabilityTable';
+import { AuthProfilesPanel } from '../components/AuthProfilesPanel';
 
 export default function Endpoints() {
   const navigate = useNavigate();
@@ -56,6 +57,7 @@ export default function Endpoints() {
   return <div className="space-y-4 select-text">
     <div className="flex items-center justify-between"><h1 className="text-xl font-bold">Endpoint Inventory</h1><button className="rounded border p-2 text-sm" onClick={()=>setRefresh(n=>n+1)}>Refresh inventory</button></div>
     <p className="text-sm text-[var(--text-secondary)]">Review endpoints from new Katana, GAU and Arjun runs. Discovery observations are separate from vulnerabilities. GAU URLs are historical; GET is inferred. Scope here is the source scan's exact origin.</p>
+    <AuthProfilesPanel />
     <label className="block text-sm">Source scan<select aria-label="Source scan" value={scanId} onChange={e=>{setScanId(e.target.value);setPage(1);setItems([]);setRuns([]);setTotal(0);}} className="w-full p-2 mt-1 rounded bg-[var(--bg-card)] border border-[var(--border-card)]"><option value="">Select a scan</option>{scans.map(scan=><option key={scan.scanId} value={scan.scanId}>{scan.startTime || scan.scanId} · {scan.target} · {scan.status}</option>)}</select></label>
     <input aria-label="Search endpoints" placeholder="Filter endpoint URL…" value={search} onChange={e=>{setSearch(e.target.value);setPage(1);}} className="w-full rounded p-2 border border-[var(--border-card)] bg-[var(--bg-card)]"/>
     {error && <p role="alert" className="text-red-400">{error}</p>}

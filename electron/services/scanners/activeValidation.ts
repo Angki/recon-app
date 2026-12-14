@@ -13,6 +13,8 @@ export interface ActiveValidationConfig {
   parameters: string[];
   timeoutMinutes: number;
   delaySeconds: number;
+  autoCascade?: boolean;
+  deferredUntilDiscovery?: boolean;
 }
 export function validateActiveConfig(target: string, input: unknown, tools: string[]): ActiveValidationConfig {
   const hasDiscovery = tools.some(t => ['katana', 'gau', 'arjun', 'httpx', 'ffuf'].includes(t));
@@ -57,7 +59,15 @@ export function validateActiveConfig(target: string, input: unknown, tools: stri
   const delay = raw.delaySeconds !== undefined ? raw.delaySeconds : 1;
   if (!Number.isInteger(minutes) || Number(minutes) < 1 || Number(minutes) > 30) throw new Error('Active testing deadline must be 1–30 minutes.');
   if (!Number.isInteger(delay) || Number(delay) < 1 || Number(delay) > 10) throw new Error('Request delay must be 1–10 seconds.');
-  return {scopeOrigin: scope.origin, parameters: selected, timeoutMinutes: Number(minutes), delaySeconds: Number(delay)};
+  const result: ActiveValidationConfig = {
+    scopeOrigin: scope.origin,
+    parameters: selected,
+    timeoutMinutes: Number(minutes),
+    delaySeconds: Number(delay)
+  };
+  if (raw.autoCascade !== undefined) result.autoCascade = raw.autoCascade === true;
+  if (raw.deferredUntilDiscovery !== undefined) result.deferredUntilDiscovery = raw.deferredUntilDiscovery === true;
+  return result;
 }
 
 export function activeRuntime(tool: ActiveTool, settings: Record<string, unknown>) {
@@ -171,13 +181,13 @@ export function parseSstimap(text: string, ctx: Pick<ScannerContext, 'targetUrl'
     throw new Error('SSTImap reported a command-line or runtime error; inspect its log.');
   }
 
-  const errors = text.split(/\r?\n/).filter(line => /\[(?:CRITICAL|ERROR)\]/i.test(line) || /^Error:/i.test(line));
-  if (errors.length > 0 && !/template injection/i.test(text)) {
+  const errors = text.split(/\r?\n/).filter(line => /\[(?:CRITICAL|FATAL)\]/i.test(line));
+  if (errors.length > 0 && !/template injection|identified the following injection point/i.test(text)) {
     throw new Error('SSTImap reported an execution error; inspect its log.');
   }
 
   // Check for confirmed findings
-  const confirmed = /template engine identified|injection point found|verification passed/i.test(text);
+  const confirmed = /identified the following injection point|template engine identified|injection point found|verification passed|has confirmed (?:time-based|boolean|error-based) blind injection/i.test(text);
   if (!confirmed) {
     if (/did not identify any template injection|all tested parameters do not appear to be injectable|not injectable|clean/i.test(text)) {
       return [];
@@ -190,20 +200,32 @@ export function parseSstimap(text: string, ctx: Pick<ScannerContext, 'targetUrl'
   }
 
   const findings: Record<string, unknown>[] = [];
-  const engineMatch = text.match(/([A-Za-z0-9_]+)\s*(?:\([^)]+\)\s*)?template engine identified/i)
-    || text.match(/Engine:\s*([A-Za-z0-9_]+)/i)
-    || text.match(/(Jinja2|Twig|Mako|Smarty|Freemarker|Pebble|Velocity|Tornado)/i);
+  const engineMatch = text.match(/Engine:\s*([A-Za-z0-9_]+)/i)
+    || text.match(/([A-Za-z0-9_]+)\s*(?:\([^)]+\)\s*)?template engine identified/i)
+    || text.match(/([A-Za-z0-9_]+)\s+plugin has confirmed/i)
+    || text.match(/(Jinja2|Twig|Mako|Smarty|Freemarker|Pebble|Velocity|Tornado|OGNL)/i);
   const engine = engineMatch ? engineMatch[1].trim() : 'Generic';
 
-  const paramMatch = text.match(/Parameter:\s*([a-zA-Z0-9_.[\]-]+)/i)
-    || text.match(/Testing parameter '([a-zA-Z0-9_.[\]-]+)'/i)
+  const paramMatch = text.match(/(?:Query\s+)?parameter:\s*([a-zA-Z0-9_.[\]-]+)/i)
+    || text.match(/Testing (?:if Query )?parameter '([a-zA-Z0-9_.[\]-]+)'/i)
     || text.match(/GET parameter '([a-zA-Z0-9_.[\]-]+)'/i);
   const param = paramMatch ? paramMatch[1].trim() : 'parameter';
 
+  const techniqueMatch = text.match(/Technique:\s*(.+)/i)
+    || text.match(/has confirmed\s+([a-zA-Z0-9_ -]+)\s+injection/i);
+  const technique = techniqueMatch ? techniqueMatch[1].trim() : 'blind / rendered';
+
   const payloadMatch = text.match(/Payload:\s*(.+)/i)
+    || text.match(/Injection:\s*(.+)/i)
     || text.match(/\{\{([0-9*+ -]+)\}\}/);
-  const payload = payloadMatch ? payloadMatch[1].trim() : '{{7*7}}';
+  const payload = payloadMatch ? payloadMatch[1].trim() : '*';
   const cleanPayload = payload.replace(/(?:key|token|auth|secret)=[^&\s]+/gi, '$1=[REDACTED]');
+
+  const isArithmetic = /verification passed:\s*7\*7\s*=\s*49|7\*7=49/i.test(text);
+  const verification = isArithmetic ? '7*7=49' : technique;
+  const descDetails = isArithmetic
+    ? 'Arithmetic proof verified (7*7=49).'
+    : `Technique: ${technique}.`;
 
   findings.push({
     id: `sstimap-${param}-${engine.toLowerCase()}`,
@@ -215,14 +237,15 @@ export function parseSstimap(text: string, ctx: Pick<ScannerContext, 'targetUrl'
     parameter: param,
     confidence: 'tool-confirmed',
     cwe: 'CWE-1336',
-    description: `SSTImap identified ${engine} template injection in parameter ${param}. Arithmetic proof verified (7*7=49). Immediate input sanitization and template sandboxing required.`,
+    description: `SSTImap identified ${engine} template injection in parameter ${param}. ${descDetails} Immediate input sanitization and template sandboxing required.`,
     remediation: 'Avoid passing user-supplied input directly into template rendering engines. Use context-aware autoescaping and strict input whitelisting.',
     evidence: {
       engine,
       parameter: param,
       payload: cleanPayload,
       method: 'GET',
-      verification: '7*7=49',
+      verification,
+      ...(isArithmetic ? {} : { technique })
     },
     timestamp: new Date().toISOString()
   });
@@ -339,6 +362,7 @@ export const activeAdapters: Record<string, IScannerAdapter> = {
       return [
         '-u', targetUrl,
         '-P', 'Q',
+        '-r', String(ctx.config?.sstimapTechniques || 'RE'),
         '--no-color',
         `--delay=${config.delaySeconds}`
       ];

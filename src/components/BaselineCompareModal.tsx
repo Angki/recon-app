@@ -86,6 +86,17 @@ export function BaselineCompareModal({ isOpen, currentScan, scans, onClose }: Ba
 
   const currentScanId = currentScan?.scanId;
 
+  // Baseline candidates are fetched asynchronously when the modal opens, so
+  // adopt the best candidate once they arrive instead of freezing the initial choice.
+  useEffect(() => {
+    if (!isOpen || !currentScan) return;
+    const next = pickBaseline(currentScan, scans);
+    setBaselineScanId(prev => (prev && candidates.some(scan => scan.scanId === prev) ? prev : next));
+    setComparison(null);
+    setError('');
+    setLoading(Boolean(next));
+  }, [isOpen, currentScan, scans, candidates]);
+
   useEffect(() => {
     if (!isOpen || !currentScanId || !baselineScanId) return;
     let active = true;

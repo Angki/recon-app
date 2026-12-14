@@ -41,6 +41,47 @@ test('SSTImap parser extracts engine, arithmetic proof, parameter, and confirms 
   });
 });
 
+test('SSTImap parser extracts v1.4 output with time-based blind injection and query parameter format', () => {
+  const v14Output = `
+[*] Scanning url: https://example.test/item?id=123*
+[*] Testing if Query parameter 'id' is injectable
+[+] Velocity plugin has confirmed time-based blind injection
+[+] SSTImap identified the following injection point:
+
+  Query parameter: id
+  Engine: Velocity
+  Injection: *
+  Context: text
+  OS: undetected
+  Technique: time-based blind
+  Capabilities:
+
+    Shell command execution: ok (blind)
+    Bind and reverse shell: ok
+    File write: ok (blind)
+    File read: no
+    Code evaluation: ok, java:script code (blind)
+`;
+
+  const findings = parseSstimap(v14Output, { targetUrl: 'https://example.test/item?id=123' });
+  assert.equal(findings.length, 1);
+  const f = findings[0];
+  assert.equal(f.scanner, 'sstimap');
+  assert.equal(f.severity, 'high');
+  assert.equal(f.parameter, 'id');
+  assert.equal(f.param, 'id');
+  assert.match(f.name as string, /Velocity/);
+  assert.match(f.description as string, /time-based blind/);
+  assert.deepEqual(f.evidence, {
+    engine: 'Velocity',
+    parameter: 'id',
+    payload: '*',
+    method: 'GET',
+    verification: 'time-based blind',
+    technique: 'time-based blind'
+  });
+});
+
 test('SSTImap parser distinguishes clean negative, empty output, and error conditions', () => {
   const negativeOutput = `
 [+] SSTImap v1.2.2 - Automatic SSTI detection and exploitation tool

@@ -252,12 +252,12 @@ export const TOOL_MANIFESTS: Record<string, ToolManifest> = {
     runtime: 'native',
     executionMode: 'cli',
     supportedOs: ['win32', 'linux', 'darwin'],
-    versionFlag: 'version',
+    versionFlag: '--version',
     installStrategy: {
       type: 'github-release',
       repo: 'hahwul/dalfox',
-      assetPrefix: 'dalfox_',
-      assetSuffix: '_windows_amd64.zip',
+      assetPrefix: 'dalfox-v',
+      assetSuffix: '-windows-x86_64.zip',
       exeName: 'dalfox.exe'
     },
     exitCodeSemantics: { successCodes: [0] },
@@ -624,7 +624,7 @@ export const TOOL_MANIFESTS: Record<string, ToolManifest> = {
       exeName: 'sslyze.exe'
     },
     exitCodeSemantics: { successCodes: [0, 1, 2] },
-    defaultTimeoutMs: 10 * 60 * 1000,
+    defaultTimeoutMs: 15 * 60 * 1000,
     sourceUrl: 'https://github.com/nabla-c0d3/sslyze'
   },
 
@@ -733,7 +733,7 @@ export const TOOL_MANIFESTS: Record<string, ToolManifest> = {
     executionMode: 'script',
     supportedOs: ['win32', 'linux', 'darwin'],
     versionFlag: '--version',
-    pinnedVersion: '1.2.2',
+    pinnedVersion: '1.4.0',
     minVersion: '1.2.0',
     installStrategy: {
       type: 'git-clone',
@@ -760,7 +760,7 @@ export const TOOL_MANIFESTS: Record<string, ToolManifest> = {
     executionMode: 'script',
     supportedOs: ['win32', 'linux', 'darwin'],
     versionFlag: '-h',
-    pinnedVersion: '2.2.8',
+    pinnedVersion: '2.3.0',
     minVersion: '2.2.0',
     installStrategy: {
       type: 'git-clone',
@@ -786,7 +786,6 @@ export const TOOL_MANIFESTS: Record<string, ToolManifest> = {
     executionMode: 'cli',
     supportedOs: ['win32', 'linux', 'darwin'],
     versionFlag: 'version',
-    pinnedVersion: '1.20.0',
     minVersion: '1.0.0',
     installStrategy: {
       type: 'github-release',
@@ -813,7 +812,6 @@ export const TOOL_MANIFESTS: Record<string, ToolManifest> = {
     executionMode: 'cli',
     supportedOs: ['win32', 'linux', 'darwin'],
     versionFlag: '-version',
-    pinnedVersion: '1.2.2',
     minVersion: '1.1.0',
     installStrategy: {
       type: 'github-release',

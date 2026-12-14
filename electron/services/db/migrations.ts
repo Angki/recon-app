@@ -169,6 +169,107 @@ export const MIGRATIONS: Migration[] = [
         CREATE INDEX IF NOT EXISTS idx_scan_status_scan ON scan_status(scanId);
       `);
     }
+  },
+  {
+    version: 7,
+    name: '007_incremental_auto_vacuum',
+    up: db => {
+      // Takes effect for new databases immediately; existing databases activate
+      // it during the next VACUUM run by DatabaseService.initSchema().
+      db.pragma('auto_vacuum = INCREMENTAL');
+    }
+  },
+  {
+    version: 8,
+    name: '008_audit_trail',
+    up: db => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS audit_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          timestamp TEXT NOT NULL,
+          category TEXT NOT NULL,
+          action TEXT NOT NULL,
+          actor TEXT NOT NULL,
+          target TEXT,
+          outcome TEXT NOT NULL,
+          detailsJson TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_audit_events_timestamp ON audit_events(timestamp DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_events_category ON audit_events(category, timestamp DESC);
+      `);
+    }
+  },
+  {
+    version: 9,
+    name: '009_scan_schedules',
+    up: db => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS scan_schedules (
+          id TEXT PRIMARY KEY,
+          label TEXT NOT NULL,
+          targetUrl TEXT NOT NULL,
+          configJson TEXT NOT NULL,
+          intervalMinutes INTEGER NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          nextRunAt TEXT NOT NULL,
+          lastRunAt TEXT,
+          createdAt TEXT NOT NULL,
+          updatedAt TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_scan_schedules_next_run ON scan_schedules(enabled, nextRunAt);
+      `);
+    }
+  },
+  {
+    version: 10,
+    name: '010_cve_enrichment',
+    up: db => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS cve_enrichment (
+          cveId TEXT PRIMARY KEY,
+          epssScore REAL,
+          epssPercentile REAL,
+          epssUpdatedAt TEXT,
+          kev INTEGER NOT NULL DEFAULT 0,
+          kevDueDate TEXT,
+          kevVendor TEXT,
+          kevProduct TEXT,
+          kevName TEXT,
+          kevRansomware INTEGER,
+          kevCatalogVersion TEXT,
+          fetchedAt TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_cve_enrichment_kev ON cve_enrichment(kev);
+        CREATE TABLE IF NOT EXISTS enrichment_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT
+        );
+      `);
+    }
+  },
+  {
+    version: 11,
+    name: '011_screenshot_evidence',
+    up: db => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS scan_screenshots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          scanId TEXT NOT NULL,
+          url TEXT NOT NULL,
+          filePath TEXT NOT NULL,
+          status TEXT NOT NULL,
+          reason TEXT,
+          width INTEGER,
+          height INTEGER,
+          bytes INTEGER,
+          capturedAt TEXT,
+          createdAt TEXT NOT NULL,
+          UNIQUE(scanId, url),
+          FOREIGN KEY (scanId) REFERENCES scans(scanId) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_scan_screenshots_scan ON scan_screenshots(scanId, id);
+      `);
+    }
   }
 ];
 

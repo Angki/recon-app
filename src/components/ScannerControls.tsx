@@ -30,7 +30,6 @@ interface ScannerControlsProps {
 }
 
 const DEFAULT_TARGET_PRESETS = [
-  'https://palukota.go.id',
   'http://testphp.vulnweb.com',
   'http://scanme.nmap.org',
   'https://juice-shop.herokuapp.com'
@@ -54,12 +53,21 @@ export default function ScannerControls({
   const historyRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef<HTMLDivElement>(null);
 
-  // Load target history from localStorage
+  // Load target history from localStorage & sanitize
   useEffect(() => {
     try {
       const stored = localStorage.getItem('secops_recent_targets');
       if (stored) {
-        setRecentTargets(JSON.parse(stored));
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed)) {
+          const filtered = parsed.filter(
+            (t: unknown) => typeof t === 'string' && !t.toLowerCase().includes('palukota')
+          );
+          setRecentTargets(filtered.length > 0 ? filtered : DEFAULT_TARGET_PRESETS);
+          localStorage.setItem('secops_recent_targets', JSON.stringify(filtered));
+        } else {
+          setRecentTargets(DEFAULT_TARGET_PRESETS);
+        }
       } else {
         setRecentTargets(DEFAULT_TARGET_PRESETS);
       }
@@ -141,7 +149,7 @@ export default function ScannerControls({
             type="text"
             value={targetUrl}
             onChange={(e) => setTargetUrl(e.target.value)}
-            placeholder="Target URL / Domain (e.g., palukota.go.id or https://target.com)"
+            placeholder="Target URL / Domain (e.g., testphp.vulnweb.com or https://target.com)"
             className="w-full bg-[var(--bg-app)] border border-[var(--border-card)] rounded-xl pl-9 sm:pl-20 pr-16 py-2.5 text-xs text-[var(--text-primary)] font-mono font-medium focus:outline-none focus:border-[var(--accent-primary)] focus:ring-1 focus:ring-[var(--accent-primary)] transition-all placeholder:[var(--text-muted)] shadow-inner"
             disabled={isRunning}
             onFocus={() => setShowHistory(true)}
@@ -285,7 +293,7 @@ export default function ScannerControls({
           <button
             onClick={onOpenExportReport}
             disabled={!scanId}
-            title="Export Multi-Format Security Report (SARIF, HTML, JSON, Markdown)"
+            title="Export Multi-Format Security Report (SARIF, HTML, JSON, Markdown, CSV)"
             className="flex items-center gap-1.5 bg-[var(--bg-card)] hover:bg-[var(--accent-primary)]/10 hover:text-[var(--accent-primary)] hover:border-[var(--border-glow)] disabled:opacity-40 disabled:cursor-not-allowed text-[var(--text-secondary)] border border-[var(--border-card)] px-3 py-1.5 rounded-xl font-semibold text-xs transition-all cursor-pointer shadow-sm"
           >
             <Download className="w-3.5 h-3.5 text-[var(--accent-primary)]" />

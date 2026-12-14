@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { aiService, isLoopbackHost, processStreamChunks, AI_PRESETS } from '../electron/services/aiService';
+import { aiService, isLoopbackHost, isTailscaleOrPrivateHost, processStreamChunks, AI_PRESETS } from '../electron/services/aiService';
 import { dbService } from '../electron/services/database';
 import { settingsStore } from '../electron/services/settings';
 
@@ -10,6 +10,17 @@ test('isLoopbackHost correctly validates local Ollama hosts', () => {
   assert.equal(isLoopbackHost('http://[::1]:11434'), true);
   assert.equal(isLoopbackHost('https://api.external.com'), false);
   assert.equal(isLoopbackHost('http://192.168.1.100:11434'), false);
+});
+
+test('isTailscaleOrPrivateHost correctly validates Tailscale CGNAT and private LAN hosts', () => {
+  assert.equal(isTailscaleOrPrivateHost('http://100.92.187.39:11434'), true);
+  assert.equal(isTailscaleOrPrivateHost('http://100.119.195.119:11434'), true);
+  assert.equal(isTailscaleOrPrivateHost('http://desktop-js9pfar.ts.net:11434'), true);
+  assert.equal(isTailscaleOrPrivateHost('http://127.0.0.1:11434'), true);
+  assert.equal(isTailscaleOrPrivateHost('http://192.168.1.50:11434'), true);
+  assert.equal(isTailscaleOrPrivateHost('http://10.0.0.5:11434'), true);
+  assert.equal(isTailscaleOrPrivateHost('https://api.openai.com'), false);
+  assert.equal(isTailscaleOrPrivateHost('http://8.8.8.8:11434'), false);
 });
 
 test('processStreamChunks handles fragmented JSON lines across chunk boundaries', () => {
@@ -85,6 +96,7 @@ test('AI_PRESETS provides the 4 required cybersecurity analysis presets', () => 
 
 test('testConnection and getLocalOllamaModels succeed with deterministic mock transport', async () => {
   const originalFetch = globalThis.fetch;
+  const originalSettings = settingsStore.get();
   try {
     // 1. Mock Ollama tags endpoint returning 2 models
     globalThis.fetch = async (input: RequestInfo | URL) => {
@@ -123,19 +135,26 @@ test('testConnection and getLocalOllamaModels succeed with deterministic mock tr
     assert.equal(offlineRes.success, false);
     assert.ok(offlineRes.message.includes('Connection failed'));
 
-    // 4. Test Anthropic provider configuration check (requires cloud-allowed or hybrid policy)
-    const currentSettings = settingsStore.get();
+    // 4. Anthropic provider is reachable when the cloud policy allows it
     settingsStore.save({ aiApiKey: 'test-anthropic-key-configured', aiPolicy: 'cloud-allowed' });
+    globalThis.fetch = async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('api.anthropic.com/v1/models')) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('Not found', { status: 404 });
+    };
     const anthropicRes = await aiService.testConnection('anthropic');
     assert.equal(anthropicRes.success, true);
-    assert.equal(anthropicRes.message, 'Anthropic API key configured');
-    settingsStore.save({ aiApiKey: currentSettings.aiApiKey || '', aiPolicy: currentSettings.aiPolicy || 'local-only' });
+    assert.equal(anthropicRes.message, 'Connected to Anthropic API');
 
     // 5. Enforce local-only policy against external endpoint
+    settingsStore.save({ aiPolicy: 'local-only' });
     const extRes = await aiService.testConnection('ollama', 'https://remote-ai.external.com');
     assert.equal(extRes.success, false);
     assert.ok(extRes.message.includes('local-only'));
   } finally {
     globalThis.fetch = originalFetch;
+    settingsStore.save({ aiApiKey: originalSettings.aiApiKey || '', aiPolicy: originalSettings.aiPolicy || 'local-only' });
   }
 });

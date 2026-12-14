@@ -6,7 +6,7 @@ import path from 'path';
  * Bundled fallback content discovery list. FFUF previously defaulted to a
  * machine-specific path that rarely existed and silently produced zero work.
  */
-const DEFAULT_CONTENT_PATHS = [
+export const DEFAULT_CONTENT_PATHS = [
   'admin', 'administrator', 'login', 'logout', 'register', 'signup', 'signin',
   'dashboard', 'api', 'api/v1', 'api/v2', 'graphql', 'swagger', 'swagger-ui',
   'swagger.json', 'openapi.json', 'api-docs', 'docs', 'redoc', 'health',
@@ -35,37 +35,86 @@ const DEFAULT_CONTENT_PATHS = [
   'help', 'support'
 ];
 
-const MIN_WORDLIST_ENTRIES = 8;
-const MAX_WORDLIST_BYTES = 20 * 1024 * 1024;
+export const MIN_WORDLIST_ENTRIES = 8;
+export const MAX_WORDLIST_BYTES = 20 * 1024 * 1024;
+export const BUILTIN_WORDLIST_NAME = 'common.txt';
 
-function usableEntryCount(filePath: string): number {
+export interface WordlistInspection {
+  entries: number;
+  bytes: number;
+  usable: boolean;
+  problem?: string;
+}
+
+export function wordlistsDir(): string {
+  return path.join(os.homedir(), 'Documents', 'SecOpsScans', 'wordlists');
+}
+
+function countEntries(text: string): number {
+  return text.split(/\r?\n/).filter(line => {
+    const entry = line.trim();
+    return entry.length > 0 && !entry.startsWith('#');
+  }).length;
+}
+
+export function inspectWordlist(filePath: string): WordlistInspection {
   try {
-    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return 0;
+    if (!fs.existsSync(filePath)) return { entries: 0, bytes: 0, usable: false, problem: 'File does not exist.' };
     const stats = fs.statSync(filePath);
-    if (stats.size === 0 || stats.size > MAX_WORDLIST_BYTES) return 0;
+    if (!stats.isFile()) return { entries: 0, bytes: 0, usable: false, problem: 'Not a regular file.' };
+    if (stats.size === 0) return { entries: 0, bytes: 0, usable: false, problem: 'File is empty.' };
+    if (stats.size > MAX_WORDLIST_BYTES) {
+      return { entries: 0, bytes: stats.size, usable: false, problem: 'File exceeds the 20 MB wordlist limit.' };
+    }
 
     const buffer = fs.readFileSync(filePath);
     if (buffer.length >= 2) {
       const hasUtf16Bom = (buffer[0] === 0xFF && buffer[1] === 0xFE) || (buffer[0] === 0xFE && buffer[1] === 0xFF);
-      if (hasUtf16Bom) return 0;
+      if (hasUtf16Bom) {
+        return { entries: 0, bytes: stats.size, usable: false, problem: 'UTF-16 wordlists are not supported. Save the file as UTF-8.' };
+      }
     }
     // NUL bytes indicate UTF-16/UTF-32 or a binary file, which FFUF cannot consume as UTF-8 paths.
-    if (buffer.includes(0)) return 0;
+    if (buffer.includes(0)) {
+      return { entries: 0, bytes: stats.size, usable: false, problem: 'Binary content detected. Use a plain UTF-8 text wordlist.' };
+    }
 
     const text = buffer.toString('utf8').replace(/^\uFEFF/, '');
-    if (text.includes('\uFFFD')) return 0;
+    if (text.includes('\uFFFD')) {
+      return { entries: 0, bytes: stats.size, usable: false, problem: 'Invalid UTF-8 byte sequence detected.' };
+    }
 
-    return text.split(/\r?\n/).filter(line => {
-      const entry = line.trim();
-      return entry.length > 0 && !entry.startsWith('#');
-    }).length;
+    const entries = countEntries(text);
+    if (entries < MIN_WORDLIST_ENTRIES) {
+      return {
+        entries,
+        bytes: stats.size,
+        usable: false,
+        problem: `Only ${entries} usable entries found; at least ${MIN_WORDLIST_ENTRIES} are required.`
+      };
+    }
+    return { entries, bytes: stats.size, usable: true };
   } catch {
-    return 0;
+    return { entries: 0, bytes: 0, usable: false, problem: 'File could not be read.' };
   }
 }
 
-function isUsableWordlist(filePath: string): boolean {
-  return usableEntryCount(filePath) >= MIN_WORDLIST_ENTRIES;
+export function isUsableWordlist(filePath: string): boolean {
+  return inspectWordlist(filePath).usable;
+}
+
+export function ensureBuiltinWordlist(): string | null {
+  const dir = wordlistsDir();
+  const file = path.join(dir, BUILTIN_WORDLIST_NAME);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    if (!isUsableWordlist(file)) {
+      fs.writeFileSync(file, `${DEFAULT_CONTENT_PATHS.join('\n')}\n`, 'utf8');
+    }
+    return isUsableWordlist(file) ? file : null;
+  } catch {
+    return null;
+  }
 }
 
 export function resolveWordlist(configuredPath?: string): string | null {
@@ -75,16 +124,5 @@ export function resolveWordlist(configuredPath?: string): string | null {
     if (isUsableWordlist(resolved)) return resolved;
   }
 
-  const dir = path.join(os.homedir(), 'Documents', 'SecOpsScans', 'wordlists');
-  const file = path.join(dir, 'common.txt');
-  if (isUsableWordlist(file)) return file;
-
-  try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(file, `${DEFAULT_CONTENT_PATHS.join('\n')}\n`, 'utf8');
-    if (isUsableWordlist(file)) return file;
-  } catch {
-    // Fall through to the caller, which reports an actionable engine failure.
-  }
-  return null;
+  return ensureBuiltinWordlist();
 }

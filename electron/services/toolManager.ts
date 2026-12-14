@@ -75,6 +75,42 @@ export class ToolManager {
     return this.binDir;
   }
 
+  private trustStorePath(): string {
+    return path.join(this.binDir, '.trust', 'tool-checksums.json');
+  }
+
+  private readTrustedChecksums(): Record<string, string> {
+    try {
+      const raw = fs.readFileSync(this.trustStorePath(), 'utf8');
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      return Object.fromEntries(
+        Object.entries(parsed).filter(([, value]) => typeof value === 'string') as Array<[string, string]>
+      );
+    } catch {
+      return {};
+    }
+  }
+
+  private trustedChecksumKey(toolName: string, version: string, assetName: string): string {
+    return `${toolName}@${version}:${assetName}`;
+  }
+
+  private rememberTrustedChecksum(toolName: string, version: string, assetName: string, sha256: string): void {
+    try {
+      const store = this.readTrustedChecksums();
+      store[this.trustedChecksumKey(toolName, version, assetName)] = sha256;
+      const file = this.trustStorePath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(store, null, 2), 'utf8');
+    } catch (err: unknown) {
+      logger.warn(`Could not persist tool checksum trust store: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private requiresChecksum(): boolean {
+    return process.env.RECON_REQUIRE_TOOL_CHECKSUM === '1' || settingsStore.get().requireToolChecksum === true;
+  }
+
   /**
    * Destructive tool operations (rollback/uninstall) must only ever target a
    * catalog-managed tool id. This prevents renderer-supplied paths such as
@@ -192,30 +228,112 @@ export class ToolManager {
     return tool ? tool.exeName : toolName;
   }
 
+  private readPipMetadataVersion(resolvedPath: string, packageName: string): string | null {
+    try {
+      const normalizedPkg = packageName.toLowerCase().replace(/[-_.]+/g, '[-_.]');
+      const distInfoRe = new RegExp(`^${normalizedPkg}-.+\\.dist-info$`, 'i');
+      const scriptsDir = path.dirname(resolvedPath);
+      const candidates = [
+        path.resolve(scriptsDir, '..', 'Lib', 'site-packages'),
+        path.resolve(scriptsDir, '..', 'lib')
+      ];
+      for (const base of candidates) {
+        if (!fs.existsSync(base)) continue;
+        const siteDirs = base.endsWith('site-packages')
+          ? [base]
+          : fs.readdirSync(base)
+            .filter(d => d.startsWith('python'))
+            .map(d => path.join(base, d, 'site-packages'));
+        for (const siteDir of siteDirs) {
+          if (!fs.existsSync(siteDir)) continue;
+          const distDir = fs.readdirSync(siteDir).find(entry => distInfoRe.test(entry));
+          if (!distDir) continue;
+          const metaFile = path.join(siteDir, distDir, 'METADATA');
+          if (!fs.existsSync(metaFile)) continue;
+          const meta = fs.readFileSync(metaFile, 'utf8');
+          const verMatch = meta.match(/^Version:\s*([^\r\n]+)/m);
+          if (verMatch?.[1]) {
+            const ver = verMatch[1].trim();
+            return ver.startsWith('v') ? ver : `v${ver}`;
+          }
+        }
+      }
+    } catch {
+      // Fallback to CLI probe
+    }
+    return null;
+  }
+
+  private killProcessTree(child: ReturnType<typeof spawn>) {
+    try {
+      if (process.platform === 'win32' && child.pid) {
+        spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' });
+      } else {
+        child.kill('SIGKILL');
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   async getInstalledVersion(tool: ToolDef, resolvedPath: string): Promise<string> {
+    if (tool.name === 'acunetix') {
+      return 'Built-in API Runner';
+    }
+    if (tool.name === 'wpscan') {
+      return new Promise((resolve) => {
+        const child = spawn(resolvedPath, ['image', 'inspect', '--format', '{{index .RepoTags 0}}', 'wpscanteam/wpscan:latest'], {
+          shell: false,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe']
+        });
+        let out = '';
+        child.stdout?.on('data', (d) => { out += d.toString(); });
+        const timer = setTimeout(() => { this.killProcessTree(child); resolve('Docker CLI ready'); }, 2500);
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          resolve(code === 0 && out.trim() ? `Docker (${out.trim()})` : 'Docker CLI ready');
+        });
+        child.on('error', () => { clearTimeout(timer); resolve('Not Installed'); });
+      });
+    }
+
+    const manifest = toolCatalog.get(tool.name);
+    if (manifest?.installStrategy.type === 'pip' && path.isAbsolute(resolvedPath)) {
+      const pipVer = this.readPipMetadataVersion(resolvedPath, manifest.installStrategy.package);
+      if (pipVer) return pipVer;
+    }
+
     return new Promise((resolve) => {
       const isBat = resolvedPath.toLowerCase().endsWith('.bat') || resolvedPath.toLowerCase().endsWith('.cmd');
       const executable = isBat ? (process.env.comspec || 'cmd.exe') : resolvedPath;
-      const args = isBat ? ['/c', path.basename(resolvedPath), tool.versionFlag] : [tool.versionFlag];
+      const versionArgs = tool.name === 'semgrep' ? [tool.versionFlag, '--disable-version-check'] : [tool.versionFlag];
+      const args = isBat ? ['/c', path.basename(resolvedPath), ...versionArgs] : versionArgs;
       const cwd = isBat ? path.dirname(resolvedPath) : undefined;
-      const child = spawn(executable, args, { cwd, shell: !isBat && !path.isAbsolute(resolvedPath) });
+      const child = spawn(executable, args, {
+        cwd,
+        windowsHide: true,
+        shell: !isBat && !path.isAbsolute(resolvedPath)
+      });
       let output = '';
 
       child.stdout?.on('data', (d) => { output += d.toString(); });
       child.stderr?.on('data', (d) => { output += d.toString(); });
 
       const timeout = setTimeout(() => {
-        try { child.kill(); } catch { /* ignore */ }
+        this.killProcessTree(child);
         resolve('Unknown');
-      }, 3500);
+      }, 8000);
 
       child.on('close', () => {
         clearTimeout(timeout);
-        const match = output.match(/v?(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.]+)?)/);
-        if (match) {
-          resolve(match[0].startsWith('v') ? match[0] : `v${match[0]}`);
+        const namedMatch = output.match(/(?:version|v)\s*[:]?\s*v?(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9.]+)?)/i);
+        const semverMatch = output.match(/(?<!\d\.)\bv?(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.]+)?)\b(?!\.\d)/);
+        const picked = namedMatch?.[1] || semverMatch?.[1];
+        if (picked) {
+          resolve(picked.startsWith('v') ? picked : `v${picked}`);
         } else if (output.trim()) {
-          const firstLine = output.trim().split('\n')[0].slice(0, 24);
+          const firstLine = output.trim().split('\n')[0].replace(/\r$/, '').slice(0, 28);
           resolve(firstLine || 'Installed');
         } else {
           resolve('Unknown');
@@ -250,6 +368,28 @@ export class ToolManager {
     }
   }
 
+  async getLatestPyPiVersion(pkg: string): Promise<string> {
+    if (!pkg) return 'N/A';
+    const cacheKey = `pypi:${pkg}`;
+    const cached = this.versionCache.get(cacheKey);
+    const now = Date.now();
+    if (cached && now - cached.timestamp < 1000 * 60 * 60) {
+      return cached.version;
+    }
+
+    try {
+      const res = await axios.get(`https://pypi.org/pypi/${encodeURIComponent(pkg)}/json`, {
+        timeout: 5000,
+        headers: { 'User-Agent': 'SecOps-ReconApp' }
+      });
+      const ver = res.data?.info?.version ? `v${String(res.data.info.version)}` : 'PyPI (Latest)';
+      this.versionCache.set(cacheKey, { version: ver, timestamp: now });
+      return ver;
+    } catch {
+      return cached?.version || 'PyPI (Latest)';
+    }
+  }
+
   async getHealthMatrix(): Promise<ToolHealthInfo[]> {
     const results: ToolHealthInfo[] = [];
 
@@ -263,13 +403,13 @@ export class ToolManager {
           resolvedPath = runtime.script;
           const result = await new Promise<string>((resolve) => {
             const args = runtime.kind === 'docker'
-              ? ['run','--rm','--pull=never','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',runtime.image,tool.versionFlag]
+              ? ['run', '--rm', '--pull=never', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', runtime.image, tool.versionFlag]
               : tool.name === 'sqlmap'
-                ? [runtime.script, '--version', '--batch']
+                ? [runtime.script, '--version', '--non-interactive']
                 : [runtime.script, tool.versionFlag];
-            const child = spawn(runtime.executable, args, { 
-              shell: false, 
-              cwd: runtime.kind === 'script' ? path.dirname(runtime.script) : undefined, 
+            const child = spawn(runtime.executable, args, {
+              shell: false,
+              cwd: runtime.kind === 'script' ? path.dirname(runtime.script) : undefined,
               windowsHide: true,
               stdio: ['ignore', 'pipe', 'pipe']
             });
@@ -287,7 +427,7 @@ export class ToolManager {
             || result.split('\n')[0].replace(/\r$/, '').slice(0, 80)
             || 'Runtime check failed';
         } catch (error) { currentVersion = error instanceof Error ? error.message : String(error); }
-        results.push({ name:tool.name, displayName:tool.displayName, category:tool.category, installed, currentVersion, latestVersion:supportsActiveInstall(tool.name) ? 'Pinned official revision' : 'Manual upstream', updateAvailable:false, resolvedPath, requiresManual:!supportsActiveInstall(tool.name) });
+        results.push({ name: tool.name, displayName: tool.displayName, category: tool.category, installed, currentVersion, latestVersion: supportsActiveInstall(tool.name) ? 'Pinned official revision' : 'Manual upstream', updateAvailable: false, resolvedPath, requiresManual: !supportsActiveInstall(tool.name) });
         continue;
       }
       const resolved = this.resolveToolPath(tool.name);
@@ -307,14 +447,15 @@ export class ToolManager {
       }
 
       let latestVersion = 'N/A';
+      const manifest = toolCatalog.get(tool.name);
       if (tool.repo) {
         latestVersion = await this.getLatestGitHubVersion(tool.repo);
-      } else if (tool.name === 'wapiti') {
-        latestVersion = 'PyPI (Latest)';
+      } else if (manifest?.installStrategy.type === 'pip') {
+        latestVersion = await this.getLatestPyPiVersion(manifest.installStrategy.package);
       }
 
       let updateAvailable = false;
-      if (installed && latestVersion && latestVersion !== 'N/A' && !latestVersion.includes('Check')) {
+      if (installed && latestVersion && latestVersion !== 'N/A' && !latestVersion.includes('Check') && !latestVersion.includes('Latest')) {
         const cleanCurrent = currentVersion.replace(/^v/, '').trim();
         const cleanLatest = latestVersion.replace(/^v/, '').trim();
         if (cleanCurrent !== cleanLatest && cleanCurrent !== 'Unknown') {
@@ -370,7 +511,7 @@ export class ToolManager {
     }
 
     if (supportsActiveInstall(toolName)) {
-      try { return await installActiveTool(toolName,sendOutput); }
+      try { return await installActiveTool(toolName, sendOutput); }
       catch (error) { sendOutput(`[-] Installation failed; previous runtime retained: ${error instanceof Error ? error.message : String(error)}`); return false; }
     }
     if (isActiveValidationTool(toolName)) {
@@ -387,7 +528,14 @@ export class ToolManager {
     }
 
     if (toolName === 'whatweb') {
-      sendOutput('[i] WhatWeb uses Ruby, not pip. Install from https://github.com/urbanadventurer/WhatWeb and configure its wrapper in the ReconApp bin directory. Automatic source updates are not supported.');
+      const whatwebDir = path.join(os.homedir(), 'AppData', 'Roaming', 'ReconApp', 'tools', 'WhatWeb-official');
+      if (fs.existsSync(path.join(whatwebDir, '.git'))) {
+        sendOutput('[+] Pulling latest git changes for WhatWeb...');
+        const ok = await this.runProcess('git', ['-C', whatwebDir, 'pull'], sendOutput);
+        sendOutput(ok ? '[+] WhatWeb updated successfully!' : '[-] Failed to pull latest WhatWeb changes.');
+        return ok;
+      }
+      sendOutput('[i] WhatWeb uses Ruby, not pip. Install from https://github.com/urbanadventurer/WhatWeb and configure its wrapper in the ReconApp bin directory.');
       return false;
     }
 
@@ -441,8 +589,14 @@ export class ToolManager {
         sendOutput(`[+] Cloning ${toolName} from ${repo}...`);
         await this.runProcess('git', ['clone', '--depth', '1', repo, targetDir], sendOutput);
       }
+      const sysPy = pythonVenv.findSystemPython();
+      const pyExe = sysPy.available && sysPy.path ? sysPy.path : 'python';
+      const reqPath = path.join(targetDir, 'requirements.txt');
+      if (fs.existsSync(reqPath) && sysPy.available && sysPy.path) {
+        await this.runProcess(sysPy.path, ['-m', 'pip', 'install', '--user', '--disable-pip-version-check', '-r', reqPath], sendOutput);
+      }
       const scriptName = toolName === 'corsy' ? 'corsy.py' : 'cmseek.py';
-      const cmdContent = `@echo off\r\nset PYTHONIOENCODING=utf-8\r\npython "${path.join(targetDir, scriptName)}" %*\r\n`;
+      const cmdContent = `@echo off\r\nset PYTHONIOENCODING=utf-8\r\n"${pyExe}" "${path.join(targetDir, scriptName)}" %*\r\n`;
       fs.writeFileSync(path.join(this.binDir, `${toolName}.cmd`), cmdContent);
       fs.writeFileSync(path.join(this.binDir, `${toolName}.bat`), cmdContent);
       sendOutput(`[+] ${toolName} updated successfully!`);
@@ -460,9 +614,12 @@ export class ToolManager {
       return true;
     }
 
-    // Layer 1: Attempt native -update flag ONLY for ProjectDiscovery tools that natively support it
+    // Layer 1: Attempt native -update flag ONLY for ProjectDiscovery tools that natively support it.
+    // Pinned or checksum-enforced tools skip this path because it cannot prove artifact integrity.
+    const manifest = toolCatalog.get(tool.name);
     const toolsSupportingCliUpdate = ['nuclei', 'subfinder', 'httpx', 'katana', 'alterx', 'dnsx', 'naabu', 'tlsx'];
-    if (toolsSupportingCliUpdate.includes(tool.name)) {
+    const requiresVerifiedDownload = Boolean(manifest?.pinnedVersion || manifest?.checksumSha256) || this.requiresChecksum();
+    if (toolsSupportingCliUpdate.includes(tool.name) && !requiresVerifiedDownload) {
       const resolvedPath = this.resolveToolPath(tool.name);
       sendOutput(`[+] Layer 1: Attempting native CLI update via ${resolvedPath} -update...`);
       const cliSuccess = await this.runProcess(resolvedPath, ['-update'], sendOutput);
@@ -473,26 +630,49 @@ export class ToolManager {
       }
       sendOutput(`[!] Layer 1 CLI update failed or returned non-zero. Activating Layer 2: Direct GitHub Release Downloader...`);
     } else {
-      sendOutput(`[i] Native -update flag not supported by ${tool.name}. Activating Direct GitHub Release Downloader...`);
+      sendOutput(`[i] Native -update bypassed for ${tool.name}; using verified GitHub release download...`);
     }
 
     // Layer 2: Fallback to direct GitHub Release Download
     return await this.downloadAndExtractRelease(tool, sendOutput);
   }
 
+  private async fetchRelease(tool: ToolDef, pinnedVersion?: string) {
+    const headers = { 'User-Agent': 'SecOps-ReconApp' };
+    if (pinnedVersion) {
+      const candidates = pinnedVersion.startsWith('v') ? [pinnedVersion] : [`v${pinnedVersion}`, pinnedVersion];
+      let lastError: unknown;
+      for (const tag of candidates) {
+        try {
+          return await axios.get(`https://api.github.com/repos/${tool.repo}/releases/tags/${encodeURIComponent(tag)}`, {
+            headers,
+            timeout: 10000
+          });
+        } catch (err: unknown) {
+          lastError = err;
+        }
+      }
+      throw lastError instanceof Error
+        ? lastError
+        : new Error(`Pinned release ${pinnedVersion} not found for ${tool.name}`);
+    }
+    return axios.get(`https://api.github.com/repos/${tool.repo}/releases/latest`, { headers, timeout: 10000 });
+  }
+
   private async downloadAndExtractRelease(tool: ToolDef, sendOutput: (msg: string) => void): Promise<boolean> {
     try {
-      sendOutput(`[+] Fetching latest release info for ${tool.repo}...`);
+      const manifest = toolCatalog.get(tool.name);
+      const pinnedVersion = manifest?.pinnedVersion;
+      sendOutput(pinnedVersion
+        ? `[+] Fetching pinned release ${pinnedVersion} for ${tool.repo}...`
+        : `[+] Fetching latest release info for ${tool.repo}...`);
       let version = '';
       let assetDownloadUrl = '';
       let assetName = '';
+      let assetDigest = '';
 
       try {
-        const apiURL = `https://api.github.com/repos/${tool.repo}/releases/latest`;
-        const response = await axios.get(apiURL, {
-          headers: { 'User-Agent': 'SecOps-ReconApp' },
-          timeout: 10000
-        });
+        const response = await this.fetchRelease(tool, pinnedVersion);
 
         version = response.data.tag_name.replace(/^v/, '');
         const expectedAssetName = `${tool.assetPrefix}${version}${tool.assetSuffix}`;
@@ -516,8 +696,12 @@ export class ToolManager {
         if (asset) {
           assetName = asset.name;
           assetDownloadUrl = asset.browser_download_url;
+          assetDigest = typeof asset.digest === 'string' ? asset.digest : '';
         }
       } catch (apiErr: any) {
+        if (pinnedVersion) {
+          throw new Error(`Pinned release ${pinnedVersion} could not be resolved: ${apiErr instanceof Error ? apiErr.message : String(apiErr)}. Refusing to fall back to an unpinned release.`, { cause: apiErr });
+        }
         if (apiErr.response?.status === 403) {
           sendOutput(`[!] GitHub API rate limit reached (HTTP 403). Falling back to direct HTML tag discovery...`);
           const headRes = await axios.get(`https://github.com/${tool.repo}/releases/latest`, {
@@ -594,12 +778,32 @@ export class ToolManager {
         throw new Error(`Executable ${tool.exeName} was not found inside the downloaded archive.`);
       }
 
-      // Checksum verification if pinned in catalog
-      const manifest = toolCatalog.get(tool.name);
+      // Verify the downloaded archive before extraction whenever upstream or local evidence exists.
+      const archiveHash = assetDigest.startsWith('sha256:') ? assetDigest.slice('sha256:'.length) : '';
+      const trustedKey = this.trustedChecksumKey(tool.name, version, assetName);
+      const trustedHash = archiveHash ? '' : this.readTrustedChecksums()[trustedKey] || '';
+      const expectedArchiveHash = archiveHash || trustedHash;
+      if (expectedArchiveHash) {
+        this.stagingInstaller.verifyChecksum(zipPath, expectedArchiveHash);
+        this.rememberTrustedChecksum(tool.name, version, assetName, expectedArchiveHash);
+        sendOutput(`[+] Archive SHA-256 verified (${archiveHash ? 'GitHub release digest' : 'local trust store'}).`);
+      } else {
+        const actual = this.stagingInstaller.computeSha256(zipPath);
+        this.rememberTrustedChecksum(tool.name, version, assetName, actual);
+        sendOutput(`[!] No upstream SHA-256 available for ${assetName}. Recorded trust-on-first-use digest ${actual}.`);
+        if (this.requiresChecksum()) {
+          throw new InstallerError(
+            'CHECKSUM_UNAVAILABLE',
+            `No upstream checksum available for ${assetName}. Refusing installation because checksum verification is required.`
+          );
+        }
+      }
+
+      // Optional binary-level pin from the catalog, independent from the archive digest.
       if (manifest?.checksumSha256) {
-        sendOutput(`[+] Verifying artifact SHA-256 checksum...`);
+        sendOutput(`[+] Verifying activated binary SHA-256 pin...`);
         this.stagingInstaller.verifyChecksum(stagedBinary, manifest.checksumSha256);
-        sendOutput(`[+] Checksum verified successfully!`);
+        sendOutput(`[+] Binary checksum verified successfully!`);
       }
 
       // Atomic activation: copy verified binary to production bin directory with rollback receipt
@@ -702,12 +906,11 @@ export class ToolManager {
 
     sendOutput('[*] === STARTING MASTER ENGINE & TOOL SUITE UPDATE ===');
 
-    // 1. Update Nuclei Engine & Templates
+    // 1. Update Nuclei Engine
     await this.updateTool('nuclei', sender);
-    await this.updateTool('nuclei-templates', sender);
 
-    // 2. Update Python tools via pip
-    const pyTools = ['wapiti', 'wafw00f', 'arjun', 'crlfsuite'];
+    // 2. Update Python tools via isolated virtualenvs
+    const pyTools = ['wapiti', 'wafw00f', 'arjun', 'crlfsuite', 'sslyze', 'semgrep', 'schemathesis'];
     for (const tool of pyTools) {
       await this.updateTool(tool, sender);
     }
@@ -715,12 +918,25 @@ export class ToolManager {
     // 3. Update Git tools
     await this.updateTool('corsy', sender);
     await this.updateTool('cmseek', sender);
+    await this.updateTool('whatweb', sender);
 
-    // 4. Update ProjectDiscovery suite, FFUF, Dalfox, GAU
-    const toolsToUpdate = ['subfinder', 'httpx', 'naabu', 'katana', 'dnsx', 'alterx', 'tlsx', 'ffuf', 'dalfox', 'gau'];
+    // 4. Update native GitHub release engines (ProjectDiscovery, FFUF, Dalfox, GAU, Gitleaks, Trivy, Syft, Interactsh)
+    const toolsToUpdate = [
+      'subfinder', 'httpx', 'naabu', 'katana', 'dnsx', 'alterx', 'tlsx',
+      'ffuf', 'dalfox', 'gau', 'gitleaks', 'trivy', 'syft', 'interactsh'
+    ];
     for (const tool of toolsToUpdate) {
       await this.updateTool(tool, sender);
     }
+
+    // 5. Update pinned active validation tools if Python is configured/available
+    const activeTools = ['sqlmap', 'commix', 'sstimap', 'jwt_tool'];
+    for (const tool of activeTools) {
+      await this.updateTool(tool, sender);
+    }
+
+    // 6. Update Nuclei Templates last (large YAML extraction can take several minutes on Windows)
+    await this.updateTool('nuclei-templates', sender);
 
     sendOutput('[*] === ALL TOOL ENGINE UPDATES FINISHED ===');
     if (!sender.isDestroyed()) {

@@ -1,10 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ScannerContext } from './scanners/types';
+import { ScopeEnforcer, type EngagementScope } from './workspace/scopeEnforcement';
 
 export const HOST_SOURCE_SCANNERS = new Set(['subfinder', 'alterx', 'dnsx', 'tlsx', 'httpx', 'naabu']);
 
 const HOSTS_FILE = 'discovered_hosts.txt';
+const ALTERX_CANDIDATES_FILE = 'alterx_candidates.txt';
+const DNSX_TARGETS_FILE = 'dnsx_targets.txt';
 const HOSTNAME_PATTERN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 function rootHost(target: string): string | null {
@@ -36,18 +39,27 @@ function normalizeHost(value: unknown): string | null {
   return HOSTNAME_PATTERN.test(candidate) ? candidate : null;
 }
 
-export function normalizeInScopeHosts(target: string, hosts: Iterable<unknown>): string[] {
+export function normalizeInScopeHosts(
+  target: string,
+  hosts: Iterable<unknown>,
+  scope?: EngagementScope
+): string[] {
   const root = rootHost(target);
   if (!root) return [];
+
+  const allowlist = scope?.allowlistDomains?.filter(pattern => typeof pattern === 'string' && pattern.trim()) || [];
+  const hostAllowed = (host: string) =>
+    allowlist.length === 0 || allowlist.some(pattern => ScopeEnforcer.domainMatches(host, pattern));
 
   const scoped = new Set<string>();
   for (const value of hosts) {
     const host = normalizeHost(value);
     if (!host) continue;
     if (host !== root && !host.endsWith(`.${root}`)) continue;
+    if (!hostAllowed(host)) continue;
     scoped.add(host);
   }
-  scoped.add(root);
+  if (hostAllowed(root)) scoped.add(root);
   return Array.from(scoped).sort();
 }
 
@@ -61,6 +73,9 @@ function artifactHosts(ctx: ScannerContext): string[] {
       if (!trimmed) continue;
       try {
         const data = JSON.parse(trimmed) as Record<string, unknown>;
+        // Ignore unresolved DNS records (e.g. NXDOMAIN / SERVFAIL) from dnsx NDJSON output
+        if (typeof data.status_code === 'string' && data.status_code.toUpperCase() !== 'NOERROR') continue;
+        if (data.status_code_raw !== undefined && Number(data.status_code_raw) !== 0) continue;
         for (const value of [data.host, data.input, data.url, data.final_url]) {
           if (typeof value === 'string') hosts.push(value);
         }
@@ -79,6 +94,24 @@ function hostsFilePath(ctx: ScannerContext): string {
 }
 
 export function captureDiscoveredHosts(ctx: ScannerContext): string[] {
+  const scope = ctx.config?.scope as EngagementScope | undefined;
+
+  // Alterx emits unverified subdomain permutations; store them separately so
+  // only DNS-resolved hosts populate discovered_hosts.txt for naabu/tlsx/httpx.
+  if (ctx.scannerName === 'alterx') {
+    const candidates = normalizeInScopeHosts(ctx.targetUrl || ctx.domain, [
+      ctx.domain,
+      ...artifactHosts(ctx)
+    ], scope);
+    try {
+      fs.mkdirSync(ctx.outDir, { recursive: true });
+      fs.writeFileSync(path.join(ctx.outDir, ALTERX_CANDIDATES_FILE), `${candidates.join('\n')}\n`, 'utf8');
+    } catch {
+      // Best-effort candidate export
+    }
+    return candidates;
+  }
+
   const existing: string[] = [];
   try {
     if (fs.existsSync(hostsFilePath(ctx))) {
@@ -92,7 +125,7 @@ export function captureDiscoveredHosts(ctx: ScannerContext): string[] {
     ...existing,
     ctx.domain,
     ...artifactHosts(ctx)
-  ]);
+  ], scope);
 
   try {
     fs.mkdirSync(ctx.outDir, { recursive: true });
@@ -104,12 +137,40 @@ export function captureDiscoveredHosts(ctx: ScannerContext): string[] {
   return hosts;
 }
 
+export function dnsxTargetFile(ctx: ScannerContext): string | null {
+  const verifiedFile = discoveredHostsFile(ctx);
+  const alterxFile = path.join(ctx.outDir, ALTERX_CANDIDATES_FILE);
+  if (!fs.existsSync(alterxFile) || !fs.statSync(alterxFile).isFile()) {
+    return verifiedFile;
+  }
+  try {
+    const scope = ctx.config?.scope as EngagementScope | undefined;
+    const verified = verifiedFile ? fs.readFileSync(verifiedFile, 'utf8').split(/\r?\n/) : [ctx.domain];
+    const alterx = fs.readFileSync(alterxFile, 'utf8').split(/\r?\n/);
+    const combined = normalizeInScopeHosts(ctx.targetUrl || ctx.domain, [...verified, ...alterx], scope);
+    if (combined.length <= 1) return verifiedFile;
+    const outPath = path.join(ctx.outDir, DNSX_TARGETS_FILE);
+    fs.writeFileSync(outPath, `${combined.join('\n')}\n`, 'utf8');
+    return outPath;
+  } catch {
+    return verifiedFile;
+  }
+}
+
 export function discoveredHostsFile(ctx: ScannerContext): string | null {
   try {
     const file = hostsFilePath(ctx);
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return null;
+    const scope = ctx.config?.scope as EngagementScope | undefined;
     const hosts = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(line => line.trim());
-    return hosts.length > 1 ? file : null;
+    const scoped = scope
+      ? normalizeInScopeHosts(ctx.targetUrl || ctx.domain, hosts, scope)
+      : hosts;
+    if (scope) {
+      // Downstream engines read this path directly; rewrite it so stale out-of-scope entries cannot leak through.
+      fs.writeFileSync(file, `${scoped.join('\n')}\n`, 'utf8');
+    }
+    return scoped.length > 1 ? file : null;
   } catch {
     return null;
   }

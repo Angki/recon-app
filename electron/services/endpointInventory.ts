@@ -3,6 +3,7 @@ import path from 'node:path';
 import { dbService } from './database';
 import { storage } from './storage';
 import type { ScannerContext } from './scanners/types';
+import { ScopeEnforcer, type EngagementScope } from './workspace/scopeEnforcement';
 import type { EndpointRecord, TestingDraft, WorkflowRef, WorkflowRun } from '../../src/types/workflow';
 
 export const DISCOVERY_TOOLS = ['katana', 'gau', 'arjun'];
@@ -73,15 +74,27 @@ export function parseDiscovery(tool: string, text: string): { endpoints: Candida
 }
 
 export class EndpointInventory {
+  private scopeOf(ctx: ScannerContext): EngagementScope | undefined {
+    const scope = ctx.config?.scope;
+    return scope && typeof scope === 'object' ? scope as EngagementScope : undefined;
+  }
+
+  private filterByScope(candidates: Candidate[], scope?: EngagementScope): Candidate[] {
+    if (!scope) return candidates;
+    return candidates.filter(candidate => ScopeEnforcer.isUrlInScope(candidate.url, scope).inScope);
+  }
+
   capture(ctx: ScannerContext) {
+    const scope = this.scopeOf(ctx);
     // Explicit result artifacts only: terminal diagnostics must not become endpoint data.
     if (!fs.existsSync(ctx.jsonFile)) {
       // Arjun stdout is terminal banner and diagnostic text, not JSON endpoint data
       if (ctx.scannerName !== 'arjun' && fs.existsSync(ctx.outputFile)) {
         const text = fs.readFileSync(ctx.outputFile, 'utf8');
         const result = parseDiscovery(ctx.scannerName, text);
-        this.insert(ctx.scanId, ctx.targetUrl, ctx.scannerName, result.endpoints);
-        return result.endpoints.length;
+        const candidates = this.filterByScope(result.endpoints, scope);
+        this.insert(ctx.scanId, ctx.targetUrl, ctx.scannerName, candidates, scope);
+        return candidates.length;
       }
       return 0;
     }
@@ -99,11 +112,12 @@ export class EndpointInventory {
       text = fs.readFileSync(ctx.jsonFile, 'utf8');
     }
     const result = parseDiscovery(ctx.scannerName, text);
-    this.insert(ctx.scanId, ctx.targetUrl, ctx.scannerName, result.endpoints);
-    return result.endpoints.length;
+    const candidates = this.filterByScope(result.endpoints, scope);
+    this.insert(ctx.scanId, ctx.targetUrl, ctx.scannerName, candidates, scope);
+    return candidates.length;
   }
 
-  insert(scanId: string, target: string, source: string, candidates: Candidate[]) {
+  insert(scanId: string, target: string, source: string, candidates: Candidate[], scope?: EngagementScope) {
     const db = dbService.getRawDatabase();
     if (!dbService.getScanById(scanId)) throw new Error('Scan not found');
     const origin = new URL(target).origin;
@@ -113,25 +127,37 @@ export class EndpointInventory {
     db.transaction(() => {
       for (const input of candidates) {
         const item = normalizeEndpoint(input.url,input.method,input.parameters);
+        const scopeEval = scope ? ScopeEnforcer.isUrlInScope(item.url, scope) : null;
+        if (scopeEval && !scopeEval.inScope) continue;
         const previous = get.get(scanId,item.method,item.url) as {parameters:string;sources:string} | undefined;
         const parameters = [...new Set([...item.parameters,...(previous ? JSON.parse(previous.parameters) as string[] : [])])].sort();
         const sources = [...new Set([source,...(previous ? JSON.parse(previous.sources) as string[] : [])])].sort();
-        upsert.run(scanId,item.url,item.method,JSON.stringify(parameters),JSON.stringify(sources),Number(new URL(item.url).origin === origin));
+        upsert.run(scanId,item.url,item.method,JSON.stringify(parameters),JSON.stringify(sources),Number(scopeEval?.inScope ?? (new URL(item.url).origin === origin)));
       }
     })();
-    this.syncEndpointsFile(scanId, target);
+    this.syncEndpointsFile(scanId, target, scope);
   }
 
-  syncEndpointsFile(scanId: string, target?: string) {
+  syncEndpointsFile(scanId: string, target?: string, scope?: EngagementScope) {
     try {
       const db = dbService.getRawDatabase();
       const rows = db.prepare('SELECT DISTINCT url FROM endpoints WHERE scanId = ? AND inScope = 1 LIMIT 500').all(scanId) as { url: string }[];
       const urls = new Set<string>();
       if (target) {
-        try { urls.add(new URL(target).href); } catch { /* ignore */ }
+        try {
+          const targetUrl = new URL(target).href;
+          if (!scope || ScopeEnforcer.isUrlInScope(targetUrl, scope).inScope) urls.add(targetUrl);
+        } catch { /* ignore */ }
       }
+      const mediaExtRegex = /\.(?:png|jpg|jpeg|gif|ico|webp|avif|svg|woff2?|ttf|eot|otf|mp4|webm|mp3|pdf|zip|gz|tar|css|js|map|xml|txt)$/i;
       for (const r of rows) {
-        if (r.url) urls.add(r.url);
+        if (!r.url) continue;
+        try {
+          const pathname = new URL(r.url).pathname;
+          if (!mediaExtRegex.test(pathname)) urls.add(r.url);
+        } catch {
+          if (!mediaExtRegex.test(r.url)) urls.add(r.url);
+        }
       }
       if (urls.size > 0) {
         const scanDir = storage.getScanDir(scanId);
@@ -145,7 +171,7 @@ export class EndpointInventory {
     }
   }
 
-  getParameterizedEndpoints(scanId: string, limit = 50, method = 'GET'): EndpointRecord[] {
+  getParameterizedEndpoints(scanId: string, limit = 50, method = 'GET', excludeStatic = true): EndpointRecord[] {
     try {
       const db = dbService.getRawDatabase();
       const rows = method
@@ -155,7 +181,17 @@ export class EndpointInventory {
         : db.prepare(
             "SELECT * FROM endpoints WHERE scanId = ? AND inScope = 1 AND parameters != '[]' ORDER BY length(parameters) DESC, id ASC LIMIT ?"
           ).all(scanId, limit) as Record<string, unknown>[];
-      return rows.map(row => this.decode(row));
+      const records = rows.map(row => this.decode(row));
+      const staticExtRegex = /\.(?:js|css|png|jpg|jpeg|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|map|mp4|webm|mp3|pdf|zip|gz|tar|xml|txt)(?:\?|$)/i;
+      const filtered = excludeStatic ? records.filter(r => !staticExtRegex.test(r.url)) : records;
+      // Prefer actively crawled/probed endpoints (katana/arjun/ffuf) over historical archive URLs (gau)
+      return filtered.sort((a, b) => {
+        const aLive = a.sources.some(s => s !== 'gau') ? 1 : 0;
+        const bLive = b.sources.some(s => s !== 'gau') ? 1 : 0;
+        if (aLive !== bLive) return bLive - aLive;
+        if (a.parameters.length !== b.parameters.length) return b.parameters.length - a.parameters.length;
+        return a.id - b.id;
+      });
     } catch {
       return [];
     }
@@ -189,10 +225,15 @@ export class EndpointInventory {
     try {
       const db = dbService.getRawDatabase();
       const rows = db.prepare('SELECT url FROM endpoints WHERE scanId = ? AND inScope = 1 LIMIT 200').all(scanId) as { url: string }[];
-      const schemaRegex = /\/(swagger|openapi|api-docs)(\.json|\.yaml|\.yml)?$/i;
+      const schemaPathRegex = /\/(?:swagger(?:-ui)?|openapi|api-docs|v[123]\/api-docs|swagger-resources)(?:\.(?:json|yaml|yml))?$/i;
       for (const r of rows) {
-        if (schemaRegex.test(r.url) || /\.(json|yaml|yml)$/i.test(r.url)) {
-          return r.url;
+        try {
+          const pathname = new URL(r.url).pathname;
+          if (schemaPathRegex.test(pathname)) {
+            return r.url;
+          }
+        } catch {
+          if (schemaPathRegex.test(r.url)) return r.url;
         }
       }
       return null;

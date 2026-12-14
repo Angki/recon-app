@@ -7,7 +7,7 @@ import { logger } from '../logger';
 import { activeAdapters } from './activeValidation';
 import { storage } from '../storage';
 import { resolveWordlist } from '../wordlists';
-import { discoveredHostsFile } from '../hostInventory';
+import { discoveredHostsFile, dnsxTargetFile } from '../hostInventory';
 
 function authHeaderArgs(ctx: ScannerContext): string[] {
   const headers = ctx.authHeaders || {};
@@ -153,7 +153,7 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
     }
   },
 
-    wapiti: {
+  wapiti: {
     getCommandArgs(ctx) {
       return [
         '-u', ctx.targetUrl,
@@ -244,8 +244,8 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
                 const wstgVal = (Array.isArray(v.wstg) && v.wstg.length > 0)
                   ? v.wstg[0]
                   : (Array.isArray(classWstg) && classWstg.length > 0)
-                  ? classWstg[0]
-                  : (typeof classWstg === 'string' ? classWstg : undefined);
+                    ? classWstg[0]
+                    : (typeof classWstg === 'string' ? classWstg : undefined);
 
                 findings.push({
                   id: `wapiti-${vulnType.toLowerCase().replace(/[^a-z0-9]/g, '-')}`,
@@ -363,13 +363,13 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
   },
   dnsx: {
     getCommandArgs(ctx) {
-      const hostsFile = discoveredHostsFile(ctx);
+      const hostsFile = dnsxTargetFile(ctx);
       return hostsFile
-        ? ['-l', hostsFile, '-silent', '-json', '-o', ctx.jsonFile]
-        : ['-silent', '-json', '-o', ctx.jsonFile];
+        ? ['-l', hostsFile, '-rcode', 'noerror', '-silent', '-json', '-o', ctx.jsonFile]
+        : ['-rcode', 'noerror', '-silent', '-json', '-o', ctx.jsonFile];
     },
     handleStdin(ctx, proc) {
-      if (discoveredHostsFile(ctx)) return;
+      if (dnsxTargetFile(ctx)) return;
       proc.stdin?.write(ctx.domain + '\n');
     },
     parseFindings(ctx) {
@@ -380,14 +380,17 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
       for (const line of lines) {
         try {
           const data = JSON.parse(line);
-          const ips = data.a ? data.a.join(', ') : 'Unknown IP';
+          if (typeof data.status_code === 'string' && data.status_code.toUpperCase() !== 'NOERROR') continue;
+          if (data.status_code_raw !== undefined && Number(data.status_code_raw) !== 0) continue;
+          const ips = data.a ? data.a.join(', ') : (data.cname ? `CNAME: ${data.cname.join(', ')}` : '');
+          if (!ips && !data.aaaa && !data.mx && !data.txt) continue;
           findings.push({
             id: 'dnsx-record',
             name: 'DNS Record Resolved',
             severity: 'info',
             scanner: 'dnsx',
             url: data.host || '',
-            description: `Resolved IPs: ${ips}`,
+            description: `Resolved IPs: ${ips || 'Resolved record'}`,
             timestamp: data.timestamp || new Date().toISOString(),
           });
         } catch { /* ignore */ }
@@ -568,17 +571,20 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
   },
   zap: {
     getCommandArgs(ctx) {
-      const zapHome = path.join(ctx.outDir, `zap_home_${ctx.timestamp}`);
+      const safeStamp = String(ctx.timestamp || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const zapHome = path.join(ctx.outDir, `zap_home_${safeStamp}`);
       if (!fs.existsSync(zapHome)) fs.mkdirSync(zapHome, { recursive: true });
-      
+
       // Determine ephemeral proxy port to prevent collision with port 8080 (e.g. Burp Suite or other local proxies)
       const zapPort = ctx.config?.zapPort ? String(ctx.config.zapPort) : String(Math.floor(18000 + (Math.random() * 10000)));
-      
+
       const baseArgs = [
         '-cmd',
         '-port', zapPort,
         '-config', `network.localServers.mainProxy.port=${zapPort}`,
         '-config', `proxy.port=${zapPort}`,
+        '-config', 'network.connection.timeoutInSecs=60',
+        '-config', 'connection.timeoutInSecs=60',
         '-config', 'spider.maxDepth=3',
         '-config', 'spider.maxChildren=20',
         '-dir', zapHome
@@ -606,18 +612,18 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
         if (!content) return [];
         const data = JSON.parse(content);
         const findings: Record<string, unknown>[] = [];
-        
+
         // Handle both data.site array or single site object, plus fallback to top-level alerts
         const sites = Array.isArray(data?.site) ? data.site : (data?.site ? [data.site] : []);
-        
+
         for (const site of sites) {
           const siteAlerts = Array.isArray(site?.alerts) ? site.alerts : (site?.alerts ? [site.alerts] : []);
           for (const alert of siteAlerts) {
             const rawRisk = alert.risk || (alert.riskdesc ? alert.riskdesc.split('(')[0].trim() : '');
             const risk = rawRisk.toLowerCase();
-            const severity = risk.startsWith('high') ? 'high' : 
-                             risk.startsWith('med') ? 'medium' :
-                             risk.startsWith('low') ? 'low' : 'info';
+            const severity = risk.startsWith('high') ? 'high' :
+              risk.startsWith('med') ? 'medium' :
+                risk.startsWith('low') ? 'low' : 'info';
             const firstInst = alert.instances?.[0];
 
             findings.push({
@@ -647,9 +653,9 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
           for (const alert of data.alerts) {
             const rawRisk = alert.risk || (alert.riskdesc ? alert.riskdesc.split('(')[0].trim() : '');
             const risk = rawRisk.toLowerCase();
-            const severity = risk.startsWith('high') ? 'high' : 
-                             risk.startsWith('med') ? 'medium' :
-                             risk.startsWith('low') ? 'low' : 'info';
+            const severity = risk.startsWith('high') ? 'high' :
+              risk.startsWith('med') ? 'medium' :
+                risk.startsWith('low') ? 'low' : 'info';
             findings.push({
               id: alert.pluginid ? `zap-${alert.pluginid}` : 'zap-alert',
               name: alert.name || alert.alert || 'ZAP Finding',
@@ -675,12 +681,12 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
   wpscan: {
     getCommandArgs(ctx) {
       const args = [
-        'run', '--rm', 
-        '-v', `${ctx.outDir}:/mnt`, 
-        'wpscanteam/wpscan', 
-        '--url', ctx.targetUrl, 
+        'run', '--rm',
+        '-v', `${ctx.outDir}:/mnt`,
+        'wpscanteam/wpscan',
+        '--url', ctx.targetUrl,
         '-f', 'cli-no-color',
-        '-f', 'json', 
+        '-f', 'json',
         '-o', `/mnt/${path.basename(ctx.jsonFile)}`,
         '--random-user-agent',
         '--force',
@@ -701,7 +707,7 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
       try {
         const data = JSON.parse(content);
         const findings: Record<string, unknown>[] = [];
-        
+
         if (data.scan_aborted) {
           findings.push({
             id: 'wpscan-aborted',
@@ -850,10 +856,10 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
       const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
       const data = parser.parse(content);
       const findings: Record<string, unknown>[] = [];
-      
+
       const issues = data?.XmlReport?.Issues?.Issue || data?.Issues?.Issue || [];
       const issuesArray = Array.isArray(issues) ? issues : [issues];
-      
+
       for (const issue of issuesArray) {
         if (!issue) continue;
         findings.push({
@@ -891,10 +897,10 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
       const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@_' });
       const data = parser.parse(content);
       const findings: Record<string, unknown>[] = [];
-      
+
       const vulns = data?.netsparker?.vulnerabilities?.vulnerability || data?.vulnerabilities?.vulnerability || [];
       const vulnsArray = Array.isArray(vulns) ? vulns : [vulns];
-      
+
       for (const vuln of vulnsArray) {
         if (!vuln) continue;
         findings.push({
@@ -1081,7 +1087,7 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
 
   whatweb: {
     getCommandArgs(ctx) {
-      return ['--color=never', `--log-json=${ctx.jsonFile}`, ctx.targetUrl];
+      return ['--color=never', '--open-timeout=20', '--read-timeout=30', '--max-threads=10', `--log-json=${ctx.jsonFile}`, ctx.targetUrl];
     },
     isSuccessExitCode(code: number | null) {
       return code === 0;
@@ -1306,7 +1312,9 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
 
   sslyze: {
     getCommandArgs(ctx) {
-      return ['--json_out', ctx.jsonFile, '--slow_connection', ctx.domain];
+      return ctx.config?.sslyzeSlowConnection === true
+        ? ['--json_out', ctx.jsonFile, '--slow_connection', ctx.domain]
+        : ['--json_out', ctx.jsonFile, ctx.domain];
     },
     isSuccessExitCode(code: number | null) {
       // SSLyze exits with 1 or 2 on minor warnings or partial module timeouts, while JSON is intact
@@ -1499,7 +1507,7 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
           const file = leak.File || 'unknown';
           const line = leak.StartLine || 1;
           const isKeyOrCloud = /private|rsa|aws|azure|gcp|slack|token|password|credential/i.test(ruleId);
-          
+
           findings.push({
             id: `gitleaks-${ruleId}`,
             name: `Exposed Secret: ${leak.Description || ruleId}`,
@@ -1645,9 +1653,9 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
             for (const v of res.Vulnerabilities) {
               const rawSev = (v.Severity || 'UNKNOWN').toLowerCase();
               const severity = rawSev === 'critical' ? 'critical' :
-                                rawSev === 'high' ? 'high' :
-                                rawSev === 'medium' ? 'medium' :
-                                rawSev === 'low' ? 'low' : 'info';
+                rawSev === 'high' ? 'high' :
+                  rawSev === 'medium' ? 'medium' :
+                    rawSev === 'low' ? 'low' : 'info';
 
               findings.push({
                 id: v.VulnerabilityID || 'trivy-vuln',
@@ -1668,9 +1676,9 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
             for (const m of res.Misconfigurations) {
               const rawSev = (m.Severity || 'UNKNOWN').toLowerCase();
               const severity = rawSev === 'critical' ? 'critical' :
-                                rawSev === 'high' ? 'high' :
-                                rawSev === 'medium' ? 'medium' :
-                                rawSev === 'low' ? 'low' : 'info';
+                rawSev === 'high' ? 'high' :
+                  rawSev === 'medium' ? 'medium' :
+                    rawSev === 'low' ? 'low' : 'info';
 
               findings.push({
                 id: m.ID || 'trivy-misconfig',
@@ -1962,7 +1970,7 @@ export function parseInteractsh(content: string, ctx: Pick<ScannerContext, 'targ
     const protocol = String(item.protocol || 'OOB').toUpperCase();
     const uniqueId = item['unique-id'] || 'session';
     const fullId = item['full-id'] || uniqueId;
-    
+
     // Strict IP and credential redaction
     const rawReq = item['raw-request'] ? String(item['raw-request'])
       .replace(/Authorization:\s*.+/gi, 'Authorization: [REDACTED]')

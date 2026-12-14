@@ -6,8 +6,8 @@ import os from 'node:os';
 import { settingsStore } from './settings';
 
 export const PINNED_ACTIVE_SOURCES = {
-  sqlmap: {repo:'https://github.com/sqlmapproject/sqlmap.git',revision:'9a1660aa120c526f68b637e5f232137722353522',ref:'',script:'sqlmap.py',setting:'sqlmapScriptPath'},
-  commix: {repo:'https://github.com/commixproject/commix.git',revision:'287fb3dc99ff0c720cd1e5327ddb9819d8f5c5b8',ref:'',script:'commix.py',setting:'commixScriptPath'},
+  sqlmap: {repo:'https://github.com/sqlmapproject/sqlmap.git',revision:'8b78b676c1376ae28feccd957b03bbecea05eff1',ref:'',script:'sqlmap.py',setting:'sqlmapScriptPath'},
+  commix: {repo:'https://github.com/commixproject/commix.git',revision:'cbca270c79e7e963ab433df1e82273dc81845481',ref:'',script:'commix.py',setting:'commixScriptPath'},
   sstimap: {repo:'https://github.com/vladko312/SSTImap.git',revision:'1c27fdb4a4cc7d55b66fc0e16937ee7de7047490',ref:'refs/tags/v1.4',script:'sstimap.py',setting:'sstimapScriptPath'},
   jwt_tool: {repo:'https://github.com/ticarpi/jwt_tool.git',revision:'3bc7407cf2222d6a821dcc19c776e5a1b1cb9a9b',ref:'refs/tags/v2.3.0',script:'jwt_tool.py',setting:'jwtToolScriptPath'},
 } as const;
@@ -39,8 +39,11 @@ export async function installActiveTool(tool: InstallableActiveTool, progress: (
     const source = PINNED_ACTIVE_SOURCES[tool];
     const configured = settingsStore.get().activePythonPath;
     const candidates = [configured,
+      path.join(os.homedir(),'AppData','Local','Programs','Python','Python314','python.exe'),
+      path.join(os.homedir(),'AppData','Local','Programs','Python','Python313','python.exe'),
       path.join(os.homedir(),'AppData','Local','Programs','Python','Python312','python.exe'),
       'C:\\Python314\\python.exe',
+      'C:\\Python313\\python.exe',
       ...(process.platform !== 'win32' ? ['/usr/bin/python3','/usr/local/bin/python3'] : [])].filter(Boolean) as string[];
     let python = '';
     for (const candidate of candidates) {
@@ -78,8 +81,8 @@ export async function installActiveTool(tool: InstallableActiveTool, progress: (
     }
 
     const script = path.join(directory,source.script);
-    const versionFlag = tool === 'jwt_tool' ? '-h' : '--version';
-    const {stdout:version} = await execute(python,[script,versionFlag],{windowsHide:true,timeout:20000,maxBuffer:64*1024});
+    const versionArgs = tool === 'jwt_tool' ? [script, '-h'] : tool === 'sqlmap' ? [script, '--version', '--non-interactive'] : [script, '--version'];
+    const {stdout:version} = await execute(python,versionArgs,{windowsHide:true,timeout:20000,maxBuffer:64*1024});
     if (!/\d+\.\d+/.test(version) && !/SSTImap|jwt_tool/i.test(version)) throw new Error('Tool version check failed');
     await fs.writeFile(path.join(directory,'recon-install.json'),JSON.stringify({tool,repo:source.repo,revision:source.revision,python,version:version.trim(),installedAt:new Date().toISOString()},null,2));
     settingsStore.save({activePythonPath:python,[source.setting]:script});

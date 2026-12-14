@@ -9,7 +9,7 @@ interface ExportReportModalProps {
   targetUrl: string;
 }
 
-type ReportFormat = 'html' | 'md' | 'json' | 'sarif' | 'pdf';
+type ReportFormat = 'html' | 'md' | 'json' | 'sarif' | 'pdf' | 'csv';
 
 interface FormatOption {
   value: ReportFormat;
@@ -57,6 +57,15 @@ const FORMAT_OPTIONS: FormatOption[] = [
     selectedIcon: 'bg-purple-600 text-white',
     selectedCheck: 'text-purple-400',
     icon: FileCode,
+  },
+  {
+    value: 'csv',
+    label: 'Spreadsheet Findings (.csv)',
+    description: 'Flat, RFC 4180 CSV with severity, triage, CVE, CVSS, and redacted evidence columns for Excel, BI, or ticketing imports. Formula injection is neutralized.',
+    selectedCard: 'bg-cyan-500/10 border-cyan-500 shadow-md shadow-cyan-500/20',
+    selectedIcon: 'bg-cyan-600 text-white',
+    selectedCheck: 'text-cyan-400',
+    icon: Database,
   },
   {
     value: 'json',

@@ -147,7 +147,8 @@ export class PythonVenvManager {
     toolName: string,
     packageName: string,
     pinnedVersion?: string,
-    sendOutput?: (msg: string) => void
+    sendOutput?: (msg: string) => void,
+    forceReinstall = false
   ): Promise<boolean> {
     const { venvDir } = await this.ensureVenv(toolName, sendOutput);
     const pipPath = process.platform === 'win32'
@@ -157,8 +158,12 @@ export class PythonVenvManager {
     const pkgSpec = pinnedVersion ? `${packageName}==${pinnedVersion}` : packageName;
     if (sendOutput) sendOutput(`[+] Installing ${pkgSpec} in isolated venv...`);
 
+    const pipArgs = forceReinstall
+      ? ['install', '--upgrade', '--force-reinstall', '--no-deps', pkgSpec]
+      : ['install', '--upgrade', pkgSpec];
+
     return new Promise((resolve) => {
-      const child = spawn(pipPath, ['install', '--upgrade', pkgSpec], {
+      const child = spawn(pipPath, pipArgs, {
         windowsHide: true,
         cwd: venvDir
       });

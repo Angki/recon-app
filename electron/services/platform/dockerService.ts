@@ -18,6 +18,16 @@ export class DockerService {
   findDockerDesktopExecutable(): string | null {
     if (process.platform !== 'win32') return null;
 
+    try {
+      const configured = settingsStore.get().activeDockerPath;
+      if (configured && typeof configured === 'string') {
+        const derived = path.resolve(path.dirname(configured), '..', '..', 'Docker Desktop.exe');
+        if (fs.existsSync(derived)) return derived;
+      }
+    } catch {
+      // settings store might not be initialized yet in isolated tests
+    }
+
     const candidatePaths = [
       'C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe',
       path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Docker', 'Docker', 'Docker Desktop.exe'),
@@ -69,7 +79,7 @@ export class DockerService {
   async isDockerRunning(dockerCliPath?: string): Promise<boolean> {
     const cli = dockerCliPath || this.resolveDockerCli() || 'docker';
     return new Promise<boolean>((resolve) => {
-      exec(`"${cli}" info`, { timeout: 6000 }, (err) => {
+      exec(`"${cli}" info`, { timeout: 10000 }, (err) => {
         resolve(!err);
       });
     });
@@ -110,11 +120,24 @@ export class DockerService {
   }
 
   /**
+   * Check whether Docker Desktop GUI/backend process is already running on Windows
+   */
+  isDockerDesktopRunning(): boolean {
+    if (process.platform !== 'win32') return false;
+    try {
+      const out = execSync('tasklist /FI "IMAGENAME eq Docker Desktop.exe" /NH', { stdio: 'pipe', timeout: 4000 }).toString();
+      return /Docker Desktop\.exe/i.test(out);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Ensure Docker daemon is running. If not, auto-launch Docker Desktop and poll until ready.
    */
   async ensureDockerReady(
     onProgress?: (msg: string) => void,
-    timeoutMs = 60000
+    timeoutMs = 90000
   ): Promise<{ ready: boolean; error?: string }> {
     const isRunning = await this.isDockerRunning();
     if (isRunning) {
@@ -128,15 +151,18 @@ export class DockerService {
       return { ready: false, error: errMsg };
     }
 
-    onProgress?.('[*] Docker daemon is not active. Auto-starting Docker Desktop in the background...');
-    const launched = this.launchDockerDesktop();
-    if (!launched) {
-      const errMsg = 'Failed to launch Docker Desktop process.';
-      onProgress?.(`[-] ${errMsg}`);
-      return { ready: false, error: errMsg };
+    if (this.isDockerDesktopRunning()) {
+      onProgress?.('[*] Docker Desktop process is already starting. Waiting for Docker daemon to become responsive...');
+    } else {
+      onProgress?.('[*] Docker daemon is not active. Auto-starting Docker Desktop in the background...');
+      const launched = this.launchDockerDesktop();
+      if (!launched) {
+        const errMsg = 'Failed to launch Docker Desktop process.';
+        onProgress?.(`[-] ${errMsg}`);
+        return { ready: false, error: errMsg };
+      }
+      onProgress?.('[*] Docker Desktop launched. Waiting for Docker daemon to become responsive...');
     }
-
-    onProgress?.('[*] Docker Desktop launched. Waiting for Docker daemon to become responsive...');
 
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {

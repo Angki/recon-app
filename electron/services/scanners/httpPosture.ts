@@ -3,6 +3,7 @@ import https from 'node:https';
 import { dbService } from '../database';
 import { endpointInventory } from '../endpointInventory';
 import { logger } from '../logger';
+import type { EngagementScope } from '../workspace/scopeEnforcement';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 15000;
@@ -283,7 +284,8 @@ function rawCookieFor(response: PostureResponse, cookieName: string): string {
 export async function runHttpPosture(
   scanId: string,
   targetUrl: string,
-  authHeaders: Record<string, string> = {}
+  authHeaders: Record<string, string> = {},
+  scope?: EngagementScope
 ): Promise<{ status: 'COMPLETED' | 'DEGRADED' | 'FAILED'; reason: string; resultCount: number; findings: Record<string, unknown>[] }> {
   try {
     const response = await fetchWithSameOriginRedirects(targetUrl, authHeaders);
@@ -295,7 +297,7 @@ export async function runHttpPosture(
       ? extractForms(response.body, response.finalUrl)
       : [];
     if (forms.length > 0) {
-      endpointInventory.insert(scanId, targetUrl, 'http-posture', forms);
+      endpointInventory.insert(scanId, targetUrl, 'http-posture', forms, scope);
     }
 
     const findings = buildPostureFindings(response);

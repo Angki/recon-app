@@ -26,4 +26,10 @@ dist-electron
 
 release/
 
+# Playwright
+playwright-report/
+test-results/
+
 .aider*
+
+0/

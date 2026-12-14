@@ -1,11 +1,13 @@
 import { useState, useEffect } from 'react';
 import { Routes, Route, Link, useLocation } from 'react-router-dom';
-import { Shield, History, Settings as SettingsIcon, Cpu, Layers, ShieldAlert, Radio } from 'lucide-react';
+import { Shield, History, Settings as SettingsIcon, Cpu, Layers, ShieldAlert, Radio, CalendarClock, TrendingUp } from 'lucide-react';
 import { useScanStore, type ScannerType } from './stores/useScanStore';
 import Dashboard from './pages/Dashboard';
 import HistoryPage from './pages/History';
 import SettingsPage from './pages/Settings';
 import Endpoints from './pages/Endpoints';
+import Automation from './pages/Automation';
+import RiskTrends from './pages/RiskTrends';
 import { CommandHeader } from './components/CommandHeader';
 import { ToolsHubModal } from './components/ToolsHubModal';
 import { ToastViewport } from './components/ui/ToastViewport';
@@ -167,6 +169,24 @@ function App() {
 
         <div className="pt-3 border-t border-[var(--border-card)] space-y-1">
           <Link
+            to="/trends"
+            className={getPageClass(location.pathname === '/trends')}
+            aria-current={location.pathname === '/trends' ? 'page' : undefined}
+            aria-label="Risk trends and exploit intelligence"
+          >
+            <TrendingUp className="w-4 h-4" />
+            <span>Risk Trends</span>
+          </Link>
+          <Link
+            to="/automation"
+            className={getPageClass(location.pathname === '/automation')}
+            aria-current={location.pathname === '/automation' ? 'page' : undefined}
+            aria-label="Automation and continuous monitoring"
+          >
+            <CalendarClock className="w-4 h-4" />
+            <span>Automation</span>
+          </Link>
+          <Link
             to="/settings"
             className={getPageClass(location.pathname === '/settings')}
             aria-current={location.pathname === '/settings' ? 'page' : undefined}
@@ -196,6 +216,16 @@ function App() {
         {/* Top Header */}
         <CommandHeader onOpenToolsHub={() => setShowToolsHub(true)} />
 
+        {/* Browser Preview Warning if outside Electron */}
+        {typeof window !== 'undefined' && !window.api && (
+          <div className="bg-amber-500/10 border-b border-amber-500/20 px-4 py-2 flex items-center justify-between text-xs text-amber-300 shrink-0">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold">⚠️ Web Browser Preview:</span>
+              <span>Live scanning engines and system tools require the Recon App Electron desktop window.</span>
+            </div>
+          </div>
+        )}
+
         {/* Content View */}
         <main className="flex-1 overflow-hidden p-3 md:p-4 flex flex-col min-h-0 relative">
           <div className={location.pathname === '/' ? 'h-full flex flex-col min-h-0' : 'hidden'}>
@@ -207,6 +237,8 @@ function App() {
               <Route path="/" element={<div />} />
               <Route path="/history" element={<HistoryPage />} />
               <Route path="/endpoints" element={<Endpoints />} />
+              <Route path="/automation" element={<Automation />} />
+              <Route path="/trends" element={<RiskTrends />} />
               <Route path="/settings" element={<SettingsPage />} />
             </Routes>
           </div>

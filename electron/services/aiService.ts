@@ -2,7 +2,30 @@ import { logger } from './logger';
 import { settingsStore } from './settings';
 import { dbService } from './database';
 import { exec } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import os from 'os';
 import type * as Electron from 'electron';
+
+const CLOUD_TIMEOUT_MS = 120_000;
+const CLOUD_MAX_LOGS_CHARS = 60_000;
+
+export function boundChatHistory(
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  maxTurns = 6,
+  maxChars = 24_000
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  const bounded = history.slice(-maxTurns);
+  const result: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  let budget = maxChars;
+  for (let i = bounded.length - 1; i >= 0 && budget > 0; i -= 1) {
+    const content = bounded[i].content.slice(0, Math.min(6_000, budget));
+    if (!content) continue;
+    budget -= content.length;
+    result.unshift({ role: bounded[i].role, content });
+  }
+  return result;
+}
 
 export function isLoopbackHost(urlStr: string): boolean {
   try {
@@ -197,7 +220,16 @@ export class AIService {
       } else if (provider === 'anthropic') {
         const apiKey = settings.aiApiKey;
         if (!apiKey) return { success: false, latencyMs: 0, message: 'Anthropic API key missing' };
-        return { success: true, latencyMs: 1, message: 'Anthropic API key configured' };
+        const res = await fetch('https://api.anthropic.com/v1/models', {
+          headers: {
+            'x-api-key': apiKey,
+            'anthropic-version': '2023-06-01'
+          },
+          signal: AbortSignal.timeout(8000)
+        });
+        const latencyMs = Date.now() - startTime;
+        if (!res.ok) return { success: false, latencyMs, message: `Anthropic API error: HTTP ${res.status}` };
+        return { success: true, latencyMs, message: 'Connected to Anthropic API' };
       } else {
         return { success: false, latencyMs: 0, message: `Unsupported provider: ${provider}` };
       }
@@ -335,11 +367,27 @@ export class AIService {
         contextVersion: 'v1',
         evidenceIds: structured.evidenceIds
       });
+      this.writeAnalysisArtifact(scanId, preset, result);
     } catch (err) {
-      logger.warn(`Failed to persist AI analysis to database: ${err instanceof Error ? err.message : String(err)}`);
+      logger.warn(`Failed to persist AI analysis: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     return result;
+  }
+
+  private writeAnalysisArtifact(scanId: string, preset: string, analysis: string) {
+    const scanDir = path.join(os.homedir(), 'Documents', 'SecOpsScans', 'reports', scanId);
+    if (!fs.existsSync(scanDir)) return;
+    const target = path.join(scanDir, 'ai_analysis.txt');
+    const temporary = `${target}.${process.pid}.tmp`;
+    const header = `[AI Analysis] Preset: ${preset} | Generated: ${new Date().toISOString()}\n\n`;
+    try {
+      fs.writeFileSync(temporary, header + analysis, 'utf8');
+      fs.renameSync(temporary, target);
+    } catch (err) {
+      try { fs.unlinkSync(temporary); } catch { /* ignore */ }
+      logger.warn(`Failed to write ai_analysis.txt: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   async chatCopilot(
@@ -367,7 +415,7 @@ export class AIService {
     const systemPrompt = `You are Recon App Security Copilot, an elite defensive cybersecurity advisor.\n${AI_SYSTEM_GUARDRAILS}\n\nBase all answers strictly on the following scan context and technical facts:\n\n${structured.context}`;
 
     const safeMessage = redactAiInput(message);
-    const safeHistory = history.map(h => ({ role: h.role, content: redactAiInput(h.content) }));
+    const safeHistory = boundChatHistory(history.map(h => ({ role: h.role, content: redactAiInput(h.content) })));
 
     if (provider === 'ollama') {
       return this.callOllamaChat(sender, settings.aiBaseUrl, settings.aiModel, systemPrompt, safeHistory, safeMessage);
@@ -393,8 +441,7 @@ export class AIService {
     const model = configuredModel || 'qwen2.5:7b';
     baseUrl = baseUrl.replace('http://localhost', 'http://127.0.0.1');
 
-    // Keep only last 6 turns of conversation to prevent prompt bloat and timeouts
-    const boundedHistory = history.slice(-6);
+    const boundedHistory = boundChatHistory(history);
 
     const messages = [
       { role: 'system', content: systemPrompt },
@@ -415,8 +462,8 @@ export class AIService {
           messages,
           stream: false,
           options: {
-            num_ctx: 4096,
-            temperature: 0.3
+            num_ctx: 8192,
+            temperature: model.toLowerCase().includes('recon-analyst') ? 0.7 : 0.3
           }
         }),
         signal: AbortSignal.timeout(OLLAMA_CHAT_TIMEOUT_MS)
@@ -456,10 +503,11 @@ export class AIService {
         model: 'gpt-4o',
         messages: [
           { role: 'system', content: systemPrompt },
-          ...history,
+          ...boundChatHistory(history),
           { role: 'user', content: message }
         ]
-      })
+      }),
+      signal: AbortSignal.timeout(CLOUD_TIMEOUT_MS)
     });
 
     if (!res.ok) {
@@ -494,13 +542,17 @@ export class AIService {
     const safeLogs = redactAiInput(logs);
     const safePrompt = redactAiInput(prompt);
 
+    const boundedLogs = safeLogs.length > CLOUD_MAX_LOGS_CHARS
+      ? safeLogs.slice(safeLogs.length - CLOUD_MAX_LOGS_CHARS)
+      : safeLogs;
+
     try {
       if (provider === 'gemini') {
-        return await this.callGemini(apiKey, safeLogs, safePrompt);
+        return await this.callGemini(apiKey, boundedLogs, safePrompt);
       } else if (provider === 'openai') {
-        return await this.callOpenAI(apiKey, safeLogs, safePrompt);
+        return await this.callOpenAI(apiKey, boundedLogs, safePrompt);
       } else if (provider === 'anthropic') {
-        return await this.callAnthropic(apiKey, safeLogs, safePrompt);
+        return await this.callAnthropic(apiKey, boundedLogs, safePrompt);
       } else if (provider === 'ollama') {
         return await this.callOllama(sender, settings.aiBaseUrl, settings.aiModel, safeLogs, safePrompt);
       } else {
@@ -524,7 +576,8 @@ export class AIService {
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(CLOUD_TIMEOUT_MS)
     });
 
     if (!response.ok) {
@@ -552,7 +605,8 @@ export class AIService {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${apiKey}`
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(CLOUD_TIMEOUT_MS)
     });
 
     if (!response.ok) {
@@ -581,7 +635,8 @@ export class AIService {
         'x-api-key': apiKey,
         'anthropic-version': '2023-06-01'
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(CLOUD_TIMEOUT_MS)
     });
 
     if (!response.ok) {
@@ -613,7 +668,7 @@ export class AIService {
       disclosure = '\n[NOTICE: Log stream truncated to most recent 15,000 characters for context budget]\n';
     }
     
-    const isThinkingModel = model.toLowerCase().startsWith('qwen3');
+    const isThinkingModel = model.toLowerCase().startsWith('qwen3') || model.toLowerCase().includes('recon-analyst');
     const advisoryHeader = 'Advisory role: Provide insights grounded strictly in the logs and finding evidence below. Do not attempt to reclassify severity or close issues.\n';
     const finalPrompt = isThinkingModel
       ? `/no_think\n${advisoryHeader}${prompt}${disclosure}\n\nLogs:\n${truncatedLogs}`
@@ -624,7 +679,11 @@ export class AIService {
     const payload = {
       model: model,
       prompt: finalPrompt,
-      stream: true
+      stream: true,
+      options: {
+        num_ctx: 8192,
+        temperature: model.toLowerCase().includes('recon-analyst') ? 0.7 : 0.3
+      }
     };
 
     sender?.send?.('ai:progress', `Querying local Ollama model (${model})...`);

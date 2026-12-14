@@ -12,6 +12,7 @@ import ScannerControls from '../components/ScannerControls';
 import ToolSelection from '../components/ToolSelection';
 import ActiveTestingPanel, { type ActivePlan } from '../components/ActiveTestingPanel';
 import FindingsSummary from '../components/FindingsSummary';
+import ScreenshotEvidencePanel from '../components/ScreenshotEvidencePanel';
 import { ExportReportModal } from '../components/ExportReportModal';
 import { Modal } from '../components/ui/Modal';
 import type { Vulnerability } from '../types/vulnerability';
@@ -227,7 +228,7 @@ export default function Dashboard({ onOpenToolsHub }: { onOpenToolsHub?: () => v
   const [savedAnalyses, setSavedAnalyses] = useState<Record<string, { analysisText: string; model?: string; createdAt?: string }>>({});
   const [activeAiModel, setActiveAiModel] = useState<string>('recon-analyst:latest');
   const [activeAiProvider, setActiveAiProvider] = useState<string>('ollama');
-  const [activeAiBaseUrl, setActiveAiBaseUrl] = useState<string>('http://100.119.195.119:11434');
+  const [activeAiBaseUrl, setActiveAiBaseUrl] = useState<string>('http://100.92.187.39:11434');
   const [copiedReport, setCopiedReport] = useState<boolean>(false);
   const [copilotMessages, setCopilotMessages] = useState<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
   const [copilotInput, setCopilotInput] = useState<string>('');
@@ -506,10 +507,8 @@ export default function Dashboard({ onOpenToolsHub }: { onOpenToolsHub?: () => v
       }
     }).catch(() => {});
     // A short-lived tool may finish before the scan-id-dependent IPC listeners mount.
-    window.api.getHistory().then((history: Array<Record<string, unknown>>) => {
-      if (useScanStore.getState().scanId !== scanId) return;
-      const scan = history.find(item => item.scanId === scanId);
-      if (!scan) return;
+    window.api.getScan(scanId).then((scan: Record<string, unknown> | null) => {
+      if (!scan || useScanStore.getState().scanId !== scanId) return;
       applyPersistedEngineStatuses(scan);
       const terminal = [...ENGINE_TERMINAL_STATUSES, 'CANCELLED'];
       if (terminal.includes(String(scan.status)) && !['STOPPED','STOPPING'].includes(useScanStore.getState().status)) useScanStore.getState().setStatus(String(scan.status));
@@ -592,6 +591,10 @@ export default function Dashboard({ onOpenToolsHub }: { onOpenToolsHub?: () => v
   };
 
   const handleStartScan = async () => {
+    if (typeof window === 'undefined' || !window.api?.startScan) {
+      toast.error('Recon App scan engine requires the Electron desktop application window. Scanning is not available in a standalone browser tab.', 'Desktop Engine Required');
+      return;
+    }
     if (['STARTING', 'RUNNING', 'STOPPING'].includes(useScanStore.getState().status)) return;
     let finalUrl = targetUrl.trim();
     if (!finalUrl.startsWith('http')) {
@@ -714,10 +717,8 @@ export default function Dashboard({ onOpenToolsHub }: { onOpenToolsHub?: () => v
         setScanId(activeId);
         setStatus('RUNNING');
         if (activeId) {
-          window.api.getHistory().then((history: Array<Record<string, unknown>>) => {
-            if (useScanStore.getState().scanId !== activeId) return;
-            const scan = history.find(item => item.scanId === activeId);
-            if (!scan) return;
+          window.api.getScan(activeId).then((scan: Record<string, unknown> | null) => {
+            if (!scan || useScanStore.getState().scanId !== activeId) return;
             applyPersistedEngineStatuses(scan);
           }).catch(() => {});
         }
@@ -789,7 +790,7 @@ export default function Dashboard({ onOpenToolsHub }: { onOpenToolsHub?: () => v
   }, [selectedTools, scannerStatus]);
 
   const handleStopScan = async () => {
-    if (!scanId) return;
+    if (!scanId || !window.api?.stopScan) return;
     setStatus('STOPPING');
     const res = await window.api.stopScan(scanId);
     if (res.success) {
@@ -803,7 +804,7 @@ export default function Dashboard({ onOpenToolsHub }: { onOpenToolsHub?: () => v
   };
 
   const handleOpenFolder = () => {
-    if (scanId) {
+    if (scanId && window.api?.openReportFolder) {
       window.api.openReportFolder(scanId);
     }
   };
@@ -1366,14 +1367,17 @@ export default function Dashboard({ onOpenToolsHub }: { onOpenToolsHub?: () => v
           id="workspace-panel"
           aria-labelledby={`dashboard-tab-${mainTab}`}
         >
-          <div className="h-full w-full">
-            <VulnerabilityTable 
-              scanId={scanId} 
-              refreshTrigger={allFindings.length} 
-              onOpenExportReport={() => setShowExportModal(true)}
-              externalSeverityFilter={severityFilter}
-              onSeverityFilterChange={setSeverityFilter}
-            />
+          <div className="h-full w-full flex flex-col">
+            {scanId && <ScreenshotEvidencePanel scanId={scanId} />}
+            <div className="flex-1 min-h-0">
+              <VulnerabilityTable 
+                scanId={scanId} 
+                refreshTrigger={allFindings.length} 
+                onOpenExportReport={() => setShowExportModal(true)}
+                externalSeverityFilter={severityFilter}
+                onSeverityFilterChange={setSeverityFilter}
+              />
+            </div>
           </div>
         </div>
       ) : (
@@ -1411,6 +1415,18 @@ export default function Dashboard({ onOpenToolsHub }: { onOpenToolsHub?: () => v
                       {activeAiBaseUrl.replace(/^https?:\/\//, '')}
                     </span>
                   </span>
+
+                  {activeAiBaseUrl.includes('100.92.187.39') && (
+                    <button
+                      type="button"
+                      onClick={() => window.api?.openExternal?.('http://100.92.187.39:11435')}
+                      className="text-[10px] font-medium text-emerald-400 hover:text-emerald-300 flex items-center gap-1 bg-emerald-950/40 px-2.5 py-1 rounded-xl border border-emerald-800/40 transition-colors shadow-sm cursor-pointer"
+                      title="Open Ollama Web Management Portal (:11435) in default browser"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>Portal :11435</span>
+                    </button>
+                  )}
 
                   {aiResponse && (
                     <div className="flex items-center gap-2">
