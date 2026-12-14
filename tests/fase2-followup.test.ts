@@ -479,3 +479,46 @@ test('sstimap defaults to non-blind RE techniques while preserving explicit over
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('dnsx prunes dead passive subfinder hosts, alterx bounds permutations, nmap applies fast reliable flags, and orphan engine statuses reconcile', async () => {
+  const hostInventory = await import('../electron/services/hostInventory');
+  const { dbService } = await import('../electron/services/database');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dnsx-prune-'));
+  try {
+    const subCtx = fixture(dir, 'subfinder');
+    // Share the same outDir across staged discovery tools
+    const sharedDir = subCtx.outDir;
+    fs.writeFileSync(subCtx.jsonFile, [
+      JSON.stringify({ host: 'dead-ct.example.com', source: 'crtsh' }),
+      JSON.stringify({ host: 'live.example.com', source: 'crtsh' })
+    ].join('\n'));
+    const passiveHosts = hostInventory.captureDiscoveredHosts(subCtx);
+    assert.deepEqual(passiveHosts, ['dead-ct.example.com', 'example.com', 'live.example.com']);
+
+    const alterxCtx = { ...subCtx, scannerName: 'alterx', outDir: sharedDir };
+    const alterxArgs = ScannerAdapters.alterx.getCommandArgs(alterxCtx);
+    assert.ok(alterxArgs.includes('-limit') && alterxArgs.includes('500'));
+
+    const dnsCtx = { ...subCtx, scannerName: 'dnsx', outDir: sharedDir, jsonFile: path.join(sharedDir, 'dnsx.json') };
+    fs.writeFileSync(dnsCtx.jsonFile, [
+      JSON.stringify({ host: 'example.com', status_code: 'NOERROR', a: ['93.184.216.34'] }),
+      JSON.stringify({ host: 'live.example.com', status_code: 'NOERROR', a: ['93.184.216.35'] })
+    ].join('\n'));
+    const verifiedHosts = hostInventory.captureDiscoveredHosts(dnsCtx);
+    assert.deepEqual(verifiedHosts, ['example.com', 'live.example.com'], 'dead passive hosts must be pruned once dnsx resolves live hosts');
+
+    const nmapArgs = ScannerAdapters.nmap.getCommandArgs(fixture(dir, 'nmap'));
+    assert.ok(nmapArgs.includes('-T4') && nmapArgs.includes('--max-retries') && nmapArgs.includes('--host-timeout'));
+
+    const orphanScanId = 'orphan-engine-scan';
+    dbService.insertScan(orphanScanId, 'https://example.com/', 'INTERRUPTED', new Date().toISOString(), {});
+    dbService.updateScannerStatus(orphanScanId, 'nmap', 'RUNNING');
+    const reconciled = dbService.reconcileOrphanedEngineStatuses();
+    assert.ok(reconciled >= 1);
+    const updatedScan = dbService.getScanById(orphanScanId) as Record<string, unknown>;
+    assert.equal(updatedScan.nmapStatus, 'STOPPED');
+    dbService.deleteScan(orphanScanId);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

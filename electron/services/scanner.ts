@@ -1226,14 +1226,22 @@ export class ScannerService {
 
   /** Kill all running scans — called on app quit */
   killAll() {
+    const now = new Date().toISOString();
     for (const [scanId, processes] of this.activeScans) {
       this.stoppedScans.add(scanId);
       for (const proc of Object.values(processes)) {
         this.killProcess(proc);
       }
+      try {
+        dbService.stopNonTerminalEngines(scanId, 'Interrupted when the application closed.', now);
+        dbService.updateScanStatus(scanId, 'INTERRUPTED', now);
+      } catch {
+        // Best-effort synchronous persistence during shutdown
+      }
       logger.info(`Killed processes for scan ${scanId} (app quit)`);
     }
     this.activeScans.clear();
+    this.scanRemainingTools.clear();
     for (const interval of this.statEmitIntervals.values()) clearInterval(interval);
     this.statEmitIntervals.clear();
     processLock.clearAll();

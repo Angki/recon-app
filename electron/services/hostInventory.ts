@@ -121,11 +121,14 @@ export function captureDiscoveredHosts(ctx: ScannerContext): string[] {
     // Start from the newly discovered hosts if the previous snapshot is unreadable.
   }
 
-  const hosts = normalizeInScopeHosts(ctx.targetUrl || ctx.domain, [
-    ...existing,
-    ctx.domain,
-    ...artifactHosts(ctx)
-  ], scope);
+  const resolved = artifactHosts(ctx);
+  // When dnsx resolves candidates (which already include existing passive hosts + alterx),
+  // prune dead NXDOMAIN passive subdomains by replacing discovered_hosts.txt with DNS-verified hosts.
+  const seedHosts = ctx.scannerName === 'dnsx' && resolved.length > 0
+    ? [ctx.domain, ...resolved]
+    : [...existing, ctx.domain, ...resolved];
+
+  const hosts = normalizeInScopeHosts(ctx.targetUrl || ctx.domain, seedHosts, scope);
 
   try {
     fs.mkdirSync(ctx.outDir, { recursive: true });

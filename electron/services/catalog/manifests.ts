@@ -617,7 +617,7 @@ export const TOOL_MANIFESTS: Record<string, ToolManifest> = {
     runtime: 'python-pip',
     executionMode: 'cli',
     supportedOs: ['win32', 'linux', 'darwin'],
-    versionFlag: '--version',
+    versionFlag: '--help',
     installStrategy: {
       type: 'pip',
       package: 'sslyze',

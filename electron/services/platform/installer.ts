@@ -82,12 +82,16 @@ export class StagingInstaller {
       // 1. Move/copy staging artifact to live path
       fs.copyFileSync(stagingFilePath, liveFilePath);
 
-      // 2. Clean up staging artifact
+      // 2. Clean up staging artifact (only if inside .staging; preserve live virtualenv launchers)
       try {
-        fs.unlinkSync(stagingFilePath);
-        const stagingDir = path.dirname(stagingFilePath);
-        if (fs.readdirSync(stagingDir).length === 0) {
-          fs.rmdirSync(stagingDir);
+        const stagingRoot = path.resolve(this.baseDir, '.staging') + path.sep;
+        const resolvedSource = path.resolve(stagingFilePath);
+        if (resolvedSource.toLowerCase().startsWith(stagingRoot.toLowerCase())) {
+          fs.unlinkSync(stagingFilePath);
+          const stagingDir = path.dirname(stagingFilePath);
+          if (fs.readdirSync(stagingDir).length === 0) {
+            fs.rmdirSync(stagingDir);
+          }
         }
       } catch { /* non-fatal cleanup */ }
 

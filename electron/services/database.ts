@@ -209,6 +209,26 @@ export class DatabaseService {
       return;
     }
     ScanStateMachine.recoverDanglingScans(this);
+    this.reconcileOrphanedEngineStatuses();
+  }
+
+  reconcileOrphanedEngineStatuses(): number {
+    try {
+      const now = new Date().toISOString();
+      const reason = 'Interrupted when the application session ended; no active engine process remained.';
+      const stmt = this.db.prepare(`
+        UPDATE scan_status
+        SET status = 'STOPPED', reason = COALESCE(reason, ?), updatedAt = ?
+        WHERE status IN ('RUNNING', 'QUEUED', 'VALIDATING', 'PARSING')
+          AND scanId IN (
+            SELECT scanId FROM scans
+            WHERE status NOT IN ('RUNNING', 'VALIDATING', 'PARSING', 'QUEUED')
+          )
+      `);
+      return stmt.run(reason, now).changes;
+    } catch {
+      return 0;
+    }
   }
 
   private autoVacuumMode(): number {

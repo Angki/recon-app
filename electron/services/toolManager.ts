@@ -228,12 +228,16 @@ export class ToolManager {
     return tool ? tool.exeName : toolName;
   }
 
-  private readPipMetadataVersion(resolvedPath: string, packageName: string): string | null {
+  private readPipMetadataVersion(resolvedPath: string, packageName: string, toolName?: string): string | null {
     try {
       const normalizedPkg = packageName.toLowerCase().replace(/[-_.]+/g, '[-_.]');
       const distInfoRe = new RegExp(`^${normalizedPkg}-.+\\.dist-info$`, 'i');
       const scriptsDir = path.dirname(resolvedPath);
       const candidates = [
+        ...(toolName ? [
+          path.join(this.binDir, 'venvs', toolName, 'Lib', 'site-packages'),
+          path.join(this.binDir, 'venvs', toolName, 'lib')
+        ] : []),
         path.resolve(scriptsDir, '..', 'Lib', 'site-packages'),
         path.resolve(scriptsDir, '..', 'lib')
       ];
@@ -280,6 +284,18 @@ export class ToolManager {
     if (tool.name === 'acunetix') {
       return 'Built-in API Runner';
     }
+    if (tool.name === 'zap' && path.isAbsolute(resolvedPath)) {
+      try {
+        const zapDir = path.dirname(resolvedPath);
+        const versions = fs.readdirSync(zapDir)
+          .map(f => f.match(/^zap-(\d+\.\d+(?:\.\d+)?)\.jar$/i)?.[1])
+          .filter((v): v is string => Boolean(v))
+          .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+        if (versions[0]) return `v${versions[0]}`;
+      } catch {
+        // Fallback to CLI probe
+      }
+    }
     if (tool.name === 'wpscan') {
       return new Promise((resolve) => {
         const child = spawn(resolvedPath, ['image', 'inspect', '--format', '{{index .RepoTags 0}}', 'wpscanteam/wpscan:latest'], {
@@ -300,7 +316,7 @@ export class ToolManager {
 
     const manifest = toolCatalog.get(tool.name);
     if (manifest?.installStrategy.type === 'pip' && path.isAbsolute(resolvedPath)) {
-      const pipVer = this.readPipMetadataVersion(resolvedPath, manifest.installStrategy.package);
+      const pipVer = this.readPipMetadataVersion(resolvedPath, manifest.installStrategy.package, tool.name);
       if (pipVer) return pipVer;
     }
 
@@ -323,7 +339,7 @@ export class ToolManager {
       const timeout = setTimeout(() => {
         this.killProcessTree(child);
         resolve('Unknown');
-      }, 8000);
+      }, 15000);
 
       child.on('close', () => {
         clearTimeout(timeout);
@@ -364,6 +380,23 @@ export class ToolManager {
       this.versionCache.set(repo, { version: tag, timestamp: now });
       return tag;
     } catch {
+      try {
+        const htmlRes = await axios.get(`https://github.com/${repo}/releases/latest`, {
+          timeout: 5000,
+          maxRedirects: 0,
+          validateStatus: status => status >= 200 && status < 400,
+          headers: { 'User-Agent': 'SecOps-ReconApp' }
+        });
+        const loc = String(htmlRes.headers?.location || '');
+        const tagMatch = loc.match(/\/releases\/tag\/([^/?#]+)/);
+        if (tagMatch?.[1]) {
+          const tag = decodeURIComponent(tagMatch[1]);
+          this.versionCache.set(repo, { version: tag, timestamp: now });
+          return tag;
+        }
+      } catch {
+        // Ignore fallback failure
+      }
       return cached?.version || 'Check GitHub';
     }
   }
@@ -410,6 +443,7 @@ export class ToolManager {
             const child = spawn(runtime.executable, args, {
               shell: false,
               cwd: runtime.kind === 'script' ? path.dirname(runtime.script) : undefined,
+              env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
               windowsHide: true,
               stdio: ['ignore', 'pipe', 'pipe']
             });
@@ -417,7 +451,7 @@ export class ToolManager {
             const collect = (data: Buffer) => { output = (output + data.toString()).slice(0, 8192); };
             child.stdout?.on('data', collect);
             child.stderr?.on('data', collect);
-            const timer = setTimeout(() => { child.kill(); resolve(''); }, 5000);
+            const timer = setTimeout(() => { this.killProcessTree(child); resolve(''); }, 15000);
             child.on('error', () => { clearTimeout(timer); resolve(''); });
             child.on('close', code => { clearTimeout(timer); resolve(code === 0 ? output.trim() : ''); });
           });
@@ -522,16 +556,108 @@ export class ToolManager {
     if (toolName === 'nuclei-templates') {
       const nucleiBin = this.resolveToolPath('nuclei');
       sendOutput('[+] Running nuclei -update-templates...');
-      const ok = await this.runProcess(nucleiBin, ['-update-templates'], sendOutput);
-      sendOutput(ok ? '[+] Nuclei templates updated successfully!' : '[-] Failed to update nuclei templates.');
-      return ok;
+      const captured: string[] = [];
+      const captureOutput = (msg: string) => {
+        captured.push(msg);
+        sendOutput(msg);
+      };
+      const ok = await this.runProcess(nucleiBin, ['-update-templates'], captureOutput);
+      const joined = captured.join('\n');
+      const latestTag = await this.getLatestGitHubVersion('projectdiscovery/nuclei-templates');
+      const cfgCandidates = [
+        path.join(process.env.APPDATA || '', 'nuclei', '.templates-config.json'),
+        path.join(process.env.LOCALAPPDATA || '', 'nuclei', '.templates-config.json'),
+        path.join(os.homedir(), '.config', 'nuclei', '.templates-config.json')
+      ].filter(p => path.isAbsolute(p));
+      const existingCfgPath = cfgCandidates.find(p => fs.existsSync(p));
+      let installedTplVer = '';
+      if (existingCfgPath) {
+        try {
+          const cfg = JSON.parse(fs.readFileSync(existingCfgPath, 'utf8')) as Record<string, unknown>;
+          installedTplVer = String(cfg['nuclei-templates-version'] || '');
+        } catch { /* ignore */ }
+      }
+      const alreadyAtLatest = Boolean(
+        latestTag && latestTag !== 'Check GitHub' && latestTag !== 'Unknown' &&
+        installedTplVer.replace(/^v/, '') === latestTag.replace(/^v/, '')
+      );
+      if (ok && (alreadyAtLatest || /successfully updated|already updated/i.test(joined)) && !/could not|failed to|x509:|unknown authority/i.test(joined)) {
+        sendOutput(`[+] Nuclei templates up to date (${installedTplVer || latestTag || 'latest'})!`);
+        return true;
+      }
+
+      sendOutput('[!] Native nuclei -update-templates did not reach latest release; activating verified GitHub fallback...');
+      try {
+        const tag = latestTag;
+        if (!tag || tag === 'Check GitHub' || tag === 'Unknown') {
+          throw new Error('Could not resolve latest nuclei-templates tag from GitHub');
+        }
+        const targetTemplatesDir = path.join(os.homedir(), 'nuclei-templates');
+        const gitSslArgs = process.platform === 'win32' ? ['-c', 'http.sslBackend=openssl'] : [];
+
+        // Prefer shallow git checkout at the release tag (faster and avoids Windows Defender locking PoC YAML .zip archives)
+        let updatedViaGit = false;
+        if (fs.existsSync(path.join(targetTemplatesDir, '.git'))) {
+          sendOutput(`[+] Fetching nuclei-templates ${tag} via git...`);
+          const fetched = await this.runProcess('git', [...gitSslArgs, '-C', targetTemplatesDir, 'fetch', '--depth', '1', 'origin', 'tag', tag], sendOutput);
+          if (fetched) {
+            updatedViaGit = await this.runProcess('git', [...gitSslArgs, '-C', targetTemplatesDir, '-c', 'core.hooksPath=', 'checkout', '--detach', '-f', 'FETCH_HEAD'], sendOutput);
+          }
+        } else {
+          const cloneStage = path.join(os.homedir(), `nuclei-templates.staging_${Date.now()}`);
+          sendOutput(`[+] Cloning nuclei-templates ${tag} via shallow git checkout...`);
+          const cloned = await this.runProcess('git', [...gitSslArgs, 'clone', '--depth', '1', '--branch', tag, 'https://github.com/projectdiscovery/nuclei-templates.git', cloneStage], sendOutput);
+          if (cloned && fs.existsSync(cloneStage)) {
+            const oldBackupDir = `${targetTemplatesDir}.old_${Date.now()}`;
+            if (fs.existsSync(targetTemplatesDir)) {
+              fs.renameSync(targetTemplatesDir, oldBackupDir);
+            }
+            try {
+              fs.renameSync(cloneStage, targetTemplatesDir);
+              if (fs.existsSync(oldBackupDir)) {
+                fs.rmSync(oldBackupDir, { recursive: true, force: true });
+              }
+              updatedViaGit = true;
+            } catch (swapErr) {
+              if (!fs.existsSync(targetTemplatesDir) && fs.existsSync(oldBackupDir)) {
+                fs.renameSync(oldBackupDir, targetTemplatesDir);
+              }
+              fs.rmSync(cloneStage, { recursive: true, force: true });
+              throw swapErr;
+            }
+          } else {
+            fs.rmSync(cloneStage, { recursive: true, force: true });
+          }
+        }
+
+        if (!updatedViaGit) {
+          throw new Error(`Git shallow checkout for nuclei-templates ${tag} did not succeed`);
+        }
+
+        if (existingCfgPath) {
+          try {
+            const cfg = JSON.parse(fs.readFileSync(existingCfgPath, 'utf8')) as Record<string, unknown>;
+            cfg['nuclei-templates-version'] = tag;
+            cfg['nuclei-templates-latest-version'] = tag;
+            fs.writeFileSync(existingCfgPath, JSON.stringify(cfg), 'utf8');
+          } catch { /* non-fatal */ }
+        }
+        sendOutput(`[+] Nuclei templates updated to ${tag}!`);
+        return true;
+      } catch (err: unknown) {
+        sendOutput(`[-] Failed to update nuclei templates: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
     }
 
     if (toolName === 'whatweb') {
       const whatwebDir = path.join(os.homedir(), 'AppData', 'Roaming', 'ReconApp', 'tools', 'WhatWeb-official');
       if (fs.existsSync(path.join(whatwebDir, '.git'))) {
         sendOutput('[+] Pulling latest git changes for WhatWeb...');
-        const ok = await this.runProcess('git', ['-C', whatwebDir, 'pull'], sendOutput);
+        const gitArgs = process.platform === 'win32'
+          ? ['-c', 'http.sslBackend=openssl', '-C', whatwebDir, 'pull']
+          : ['-C', whatwebDir, 'pull'];
+        const ok = await this.runProcess('git', gitArgs, sendOutput);
         sendOutput(ok ? '[+] WhatWeb updated successfully!' : '[-] Failed to pull latest WhatWeb changes.');
         return ok;
       }
@@ -581,13 +707,14 @@ export class ToolManager {
     if (['corsy', 'cmseek'].includes(toolName)) {
       const folderName = toolName === 'corsy' ? 'Corsy' : 'CMSeeK';
       const targetDir = path.join(os.homedir(), 'AppData', 'Roaming', 'ReconApp', 'tools', folderName);
+      const gitSslArgs = process.platform === 'win32' ? ['-c', 'http.sslBackend=openssl'] : [];
       if (fs.existsSync(targetDir)) {
         sendOutput(`[+] Pulling latest git changes for ${toolName}...`);
-        await this.runProcess('git', ['-C', targetDir, 'pull'], sendOutput);
+        await this.runProcess('git', [...gitSslArgs, '-C', targetDir, 'pull'], sendOutput);
       } else {
         const repo = toolName === 'corsy' ? 'https://github.com/s0md3v/Corsy.git' : 'https://github.com/Tuhinshubhra/CMSeeK.git';
         sendOutput(`[+] Cloning ${toolName} from ${repo}...`);
-        await this.runProcess('git', ['clone', '--depth', '1', repo, targetDir], sendOutput);
+        await this.runProcess('git', [...gitSslArgs, 'clone', '--depth', '1', repo, targetDir], sendOutput);
       }
       const sysPy = pythonVenv.findSystemPython();
       const pyExe = sysPy.available && sysPy.path ? sysPy.path : 'python';

@@ -330,7 +330,10 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
     }
   },
   alterx: {
-    getCommandArgs(ctx) { return ['-silent', '-o', ctx.outputFile]; },
+    getCommandArgs(ctx) {
+      const limit = Number(ctx.config?.alterxLimit) > 0 ? String(ctx.config?.alterxLimit) : '500';
+      return ['-silent', '-limit', limit, '-o', ctx.outputFile];
+    },
     handleStdin(ctx, proc) {
       const hostsFile = discoveredHostsFile(ctx);
       if (hostsFile) {
@@ -505,7 +508,9 @@ export const ScannerAdapters: Record<string, IScannerAdapter> = {
     }
   },
   nmap: {
-    getCommandArgs(ctx) { return ['-sV', '-sC', ctx.domain, '-oN', ctx.outputFile]; },
+    getCommandArgs(ctx) {
+      return ['-sV', '-sC', '-T4', '--max-retries', '2', '--host-timeout', '5m', ctx.domain, '-oN', ctx.outputFile];
+    },
     parseFindings(ctx) {
       if (!fs.existsSync(ctx.outputFile)) return [];
       const content = fs.readFileSync(ctx.outputFile, 'utf-8');
